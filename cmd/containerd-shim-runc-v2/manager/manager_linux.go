@@ -242,6 +242,9 @@ func (manager) Start(ctx context.Context, opts *bootapi.BootstrapParams) (_ *boo
 	if err != nil {
 		if errdefs.IsAlreadyExists(err) {
 			params.Address = s.addr
+			if err := addMountCapabilities(&params); err != nil {
+				return nil, err
+			}
 			return &params, nil
 		}
 		return nil, err
@@ -309,7 +312,24 @@ func (manager) Start(ctx context.Context, opts *bootapi.BootstrapParams) (_ *boo
 	}
 
 	params.Address = sockets[0].addr
+	if err := addMountCapabilities(&params); err != nil {
+		return nil, err
+	}
 	return &params, nil
+}
+
+// addMountCapabilities advertises the mount types this shim handles natively
+// so the daemon's mount manager leaves them to the shim.  "block" is only
+// advertised when the shim can set up loop devices (requires CAP_SYS_ADMIN /
+// root); otherwise the daemon's mount manager activates block mounts itself.
+func addMountCapabilities(params *bootapi.BootstrapResult) error {
+	if !canUseLoopDevices() {
+		return nil
+	}
+	if err := params.AddExtension(&types.MountCapabilities{Types: []string{"block"}}); err != nil {
+		return fmt.Errorf("failed to add mount capabilities: %w", err)
+	}
+	return nil
 }
 
 func (manager) Stop(ctx context.Context, id string) (shim.StopStatus, error) {
@@ -421,6 +441,7 @@ func (m manager) Info(ctx context.Context, optionsR io.Reader) (*types.RuntimeIn
 			return nil, fmt.Errorf("failed to marshal %T: %w", features, err)
 		}
 	}
+
 	return info, nil
 }
 
@@ -437,4 +458,18 @@ func (m manager) features(ctx context.Context, absBinary string, opts *options.O
 		return nil, err
 	}
 	return &feat, nil
+}
+
+// canUseLoopDevices reports whether the current process can set up loop
+// devices.  It probes /dev/loop-control with O_RDWR, which is the resource
+// gated by CAP_SYS_ADMIN for LOOP_CTL_GET_FREE.  When this returns false the
+// shim omits "block" from its advertised mount types so the daemon falls back
+// to privilege-free FUSE mounting.
+func canUseLoopDevices() bool {
+	f, err := os.OpenFile("/dev/loop-control", os.O_RDWR, 0)
+	if err != nil {
+		return false
+	}
+	f.Close()
+	return true
 }
