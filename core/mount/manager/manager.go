@@ -186,6 +186,14 @@ func (mm *mountManager) Activate(ctx context.Context, name string, mounts []moun
 	// caller's own slice is untouched.
 	mounts = slices.Clone(mounts)
 
+	// Propagate the caller-supplied activation labels (typically
+	// containing GC back-reference labels like
+	// "containerd.io/gc.bref.container=<cid>" set by the task manager)
+	// down to per-mount handlers so they can record their own
+	// resource-level back-references at activation time.  See
+	// mount.LabelsFromContext.
+	ctx = mount.WithActivationLabels(ctx, config.Labels)
+
 	transforms := map[string]mount.Transformer{
 		"format": mountFormatter{},
 		"mkfs": &mkfs{
@@ -210,15 +218,23 @@ func (mm *mountManager) Activate(ctx context.Context, name string, mounts []moun
 		return mount.ActivationInfo{}, fmt.Errorf("too many mounts (%d): maximum %d: %w", firstSystemMount, maxMounts, errdefs.ErrInvalidArgument)
 	}
 
-	// Get read lock to block GC context from starting
+	// Get read lock to prevent a GC collection context from starting
+	// until after the activation (with its lease) is committed to the
+	// DB.  Once committed, the referenced resources are protected from
+	// GC, so the lock is released before realizing the mounts, which
+	// may run long handler mounts (e.g. lazy blob fills).  Holding the
+	// lock across handler mounts deadlocks with a concurrent GC: GC
+	// holds the metadata DB write-lock while waiting for this rwlock,
+	// and a handler mount may need that write-lock to ingest content.
 	mm.rwlock.RLock()
-	defer mm.rwlock.RUnlock()
 
 	found, isV1, live, err := mm.staleCollision(ctx, namespace, name)
 	if err != nil {
+		mm.rwlock.RUnlock()
 		return mount.ActivationInfo{}, err
 	}
 	if found && live {
+		mm.rwlock.RUnlock()
 		return mount.ActivationInfo{}, fmt.Errorf("mount %q: %w", name, errdefs.ErrAlreadyExists)
 	}
 
@@ -408,8 +424,10 @@ func (mm *mountManager) Activate(ctx context.Context, name string, mounts []moun
 
 		return nil
 	}); err != nil {
+		mm.rwlock.RUnlock()
 		return mount.ActivationInfo{}, err
 	}
+	mm.rwlock.RUnlock()
 
 	if len(staleRecords) > 0 {
 		if err := mm.unmountRecords(ctx, staleRecords); err != nil {
