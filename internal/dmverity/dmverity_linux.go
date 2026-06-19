@@ -194,6 +194,17 @@ func FormatLayer(ctx context.Context, layerBlobPath string, opts *DmverityOption
 	metadata := DmverityMetadata{
 		RootHash:   rootHash,
 		HashOffset: hashOffset,
+		// Persisted so a no-superblock opener (opts.NoSuperblock == true
+		// callers, e.g. plugins/mount/erofs, plugins/mount/block) can
+		// reconstruct the exact block size FormatLayer used — without
+		// this, a caller that formatted with a non-default DataBlockSize
+		// (e.g. 512 for EROFS tar-index mode) would have no way to know
+		// that at Open() time, since there is no on-disk superblock to
+		// read it back from. Zero (superblock mode, or callers that never
+		// set a non-default DataBlockSize) is handled identically to the
+		// default by EffectiveBlockSize(), so this is backward compatible
+		// with older sidecars that predate this field.
+		BlockSize: opts.DataBlockSize,
 	}
 	metadataBytes, err := json.MarshalIndent(metadata, "", "  ")
 	if err != nil {
@@ -224,34 +235,96 @@ func FormatLayer(ctx context.Context, layerBlobPath string, opts *DmverityOption
 	return nil
 }
 
-// Open creates a read-only device-mapper target for transparent integrity verification.
-// It supports both superblock and no-superblock modes:
+// noSuperblockParams builds a complete verity.Params for opening a
+// no-superblock dm-verity device whose merkle tree begins at hashOffset.
 //
-//   - Superblock mode (opts == nil or opts.NoSuperblock == false):
-//     Reads dm-verity parameters from the superblock at the specified hashOffset.
-//     Only rootHash needs to be provided; all other parameters are read from the device.
-//     Use hashOffset to specify where the superblock is located (required when hash tree
-//     is stored in the same file as data).
+// Per veritysetup(8): with --no-superblock the opener must supply the same
+// parameters used at format time.  Our converter always formats with
+// sha256 / hash-type 1 / no salt / equal data & hash block sizes, so those
+// are fixed here.  DataBlocks is derived from hashOffset (= the data extent)
+// divided by the block size.  hashOffset must be a positive multiple of the
+// block size.
+func noSuperblockParams(hashOffset uint64, blockSize uint32) (verity.Params, error) {
+	if blockSize == 0 {
+		blockSize = 4096
+	}
+	if !verity.IsBlockSizeValid(blockSize) {
+		return verity.Params{}, fmt.Errorf("dmverity: invalid block size %d", blockSize)
+	}
+	if hashOffset == 0 {
+		return verity.Params{}, fmt.Errorf("dmverity: hashOffset required for no-superblock open")
+	}
+	if hashOffset%uint64(blockSize) != 0 {
+		return verity.Params{}, fmt.Errorf("dmverity: hashOffset %d not a multiple of block size %d", hashOffset, blockSize)
+	}
+	return verity.Params{
+		HashName:       "sha256",
+		HashType:       1,
+		DataBlockSize:  blockSize,
+		HashBlockSize:  blockSize,
+		DataBlocks:     hashOffset / uint64(blockSize),
+		HashAreaOffset: hashOffset,
+		NoSuperblock:   true,
+	}, nil
+}
+
+// Open creates a read-only device-mapper target for transparent integrity
+// verification. It supports both superblock and no-superblock modes,
+// exactly like Format:
 //
-//   - No-superblock mode (opts != nil and opts.NoSuperblock == true):
-//     Uses explicitly provided parameters from opts. All dm-verity parameters must be
-//     supplied programmatically since there's no superblock to read from.
+//   - Superblock mode (opts == nil or opts.NoSuperblock == false): reads
+//     dm-verity parameters from the on-disk superblock at hashOffset. Only
+//     rootHash needs to be provided; every other parameter is read from the
+//     device. This is what plugins/mount/erofs's eager (non-lazy) EROFS+verity
+//     path uses today — its .dmverity sidecar (see FormatLayer) only ever
+//     needs to carry the root hash and the superblock's own location.
+//   - No-superblock mode (opts != nil and opts.NoSuperblock == true): every
+//     dm-verity parameter is supplied out-of-band via opts/hashOffset, since
+//     there is no on-disk superblock to read them from. This is what the
+//     lazy/chunked EROFS path uses (see internal/erofsutils.VerityWriter,
+//     which appends the merkle tree directly with no superblock at all —
+//     required so the tree can be produced incrementally while chunking,
+//     without knowing the final layout up front). Callers on this path MUST
+//     set opts.NoSuperblock; there is no implicit/inferred no-superblock
+//     mode based on hashOffset or any other field.
 func Open(dataDevice string, name string, hashDevice string, rootHash string, hashOffset uint64, opts *DmverityOptions) (string, error) {
 	if rootHash == "" {
 		return "", errors.New("rootHash cannot be empty")
 	}
 
-	rootDigest, err := utils.ParseRootHash(rootHash)
+	hexHash, err := normalizeRootHash(rootHash)
+	if err != nil {
+		return "", fmt.Errorf("invalid root hash: %w", err)
+	}
+	rootDigest, err := utils.ParseRootHash(hexHash)
 	if err != nil {
 		return "", fmt.Errorf("invalid root hash: %w", err)
 	}
 
 	var params verity.Params
-
 	if opts != nil && opts.NoSuperblock {
-		params, err = convertToVerityParams(opts)
+		blockSize := uint32(4096)
+		if opts.DataBlockSize > 0 {
+			blockSize = opts.DataBlockSize
+		}
+		params, err = noSuperblockParams(hashOffset, blockSize)
 		if err != nil {
-			return "", fmt.Errorf("failed to convert options: %w", err)
+			return "", err
+		}
+		// Allow an explicit salt/hash-algorithm override for the
+		// (uncommon) eager-format no-superblock path, but keep the
+		// defaults above otherwise. The lazy/chunked converter never
+		// sets these.
+		if opts.HashAlgorithm != "" {
+			params.HashName = opts.HashAlgorithm
+		}
+		if opts.Salt != "" {
+			salt, saltSize, serr := utils.ApplySalt(opts.Salt, 256)
+			if serr != nil {
+				return "", fmt.Errorf("invalid salt: %w", serr)
+			}
+			params.Salt = salt
+			params.SaltSize = saltSize
 		}
 	} else {
 		params = verity.DefaultParams()
@@ -309,7 +382,11 @@ func Close(name string) error {
 
 // VerifyDevice ensures an existing dm-verity device matches the expected metadata and is healthy.
 func VerifyDevice(name string, rootHash string) error {
-	rootDigest, err := utils.ParseRootHash(rootHash)
+	hexHash, err := normalizeRootHash(rootHash)
+	if err != nil {
+		return fmt.Errorf("invalid root hash: %w", err)
+	}
+	rootDigest, err := utils.ParseRootHash(hexHash)
 	if err != nil {
 		return fmt.Errorf("invalid root hash: %w", err)
 	}

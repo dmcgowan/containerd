@@ -32,6 +32,7 @@ import (
 	"github.com/containerd/log"
 	"github.com/opencontainers/go-digest"
 
+	"github.com/containerd/containerd/v2/core/content/index/cache"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/core/snapshots/storage"
@@ -39,6 +40,7 @@ import (
 	"github.com/containerd/containerd/v2/internal/erofsutils"
 	"github.com/containerd/containerd/v2/internal/fsverity"
 	"github.com/containerd/containerd/v2/internal/userns"
+	blockplugin "github.com/containerd/containerd/v2/plugins/mount/block"
 )
 
 const snapshotTempDirPrefix = "new-"
@@ -64,6 +66,9 @@ type SnapshotterConfig struct {
 	// doesn't exist is treated as a cache miss. Layers missing from all of them
 	// are converted normally.
 	layerContentCaches []string
+	// cacheRoot is the root of the block cache, passed in from the snapshotter
+	// plugin root so the snapshotter can compute backing-file paths for block mounts.
+	cacheRoot string
 }
 
 // Opt is an option to configure the erofs snapshotter
@@ -128,6 +133,16 @@ func WithLayerContentCaches(paths ...string) Opt {
 	}
 }
 
+// WithCacheRoot sets the block-cache state root.  It must match the root
+// used by the daemon's block cache (plugins/mount/block and plugins/services/blockcache).
+// When set, lazy-ingested snapshots emit block mount descriptors whose Source
+// is the pre-computed sparse backing-file path.
+func WithCacheRoot(root string) Opt {
+	return func(config *SnapshotterConfig) {
+		config.cacheRoot = root
+	}
+}
+
 type MetaStore interface {
 	TransactionContext(ctx context.Context, writable bool) (context.Context, storage.Transactor, error)
 	WithTransaction(ctx context.Context, writable bool, fn storage.TransactionCallback) error
@@ -136,6 +151,7 @@ type MetaStore interface {
 
 type snapshotter struct {
 	root               string
+	cacheRoot          string // root of the block cache (shared with daemon block handler)
 	ms                 MetaStore
 	ovlOptions         []string
 	enableFsverity     bool
@@ -240,6 +256,7 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
 
 	return &snapshotter{
 		root:               root,
+		cacheRoot:          config.cacheRoot,
 		ms:                 ms,
 		ovlOptions:         config.ovlOptions,
 		enableFsverity:     config.enableFsverity,
@@ -319,8 +336,111 @@ func syncDir(dir string) error {
 	return nil
 }
 
+// layerIndexedPath returns the path for the lazy-ingest marker file.
+// When this file exists the snapshot was applied in lazy mode; the file
+// contains the blob digest that the mount manager's block handler uses.
+func (s *snapshotter) layerIndexedPath(id string) string {
+	return filepath.Join(s.root, "snapshots", id, "layer.indexed")
+}
+
+// readLayerIndexed returns the blob digest stored in the layer.indexed marker,
+// or ("", false) if the marker does not exist.
+func (s *snapshotter) readLayerIndexed(id string) (string, bool) {
+	data, err := os.ReadFile(s.layerIndexedPath(id))
+	if err != nil {
+		return "", false
+	}
+	dgst := strings.TrimSpace(string(data))
+	if dgst == "" {
+		return "", false
+	}
+	return dgst, true
+}
+
+// layerDmverityPath returns the path of the dm-verity sidecar for a
+// lazy snapshot, parallel to the layer.indexed marker.  Present iff
+// the differ persisted verity params from the layer descriptor
+// annotations during lazy ingest.
+func (s *snapshotter) layerDmverityPath(id string) string {
+	return filepath.Join(s.root, "snapshots", id, "layer.dmverity")
+}
+
+// readLayerDmverity returns the parsed dm-verity metadata for a lazy
+// snapshot, or (nil, false) if the sidecar is absent.  A
+// present-but-malformed sidecar is treated as ABSENT (logged and
+// dropped) — the hard-fail policy for verity-on-but-broken belongs
+// at mount time, not at marker-read time, because the snapshotter
+// is also called for non-mount paths (e.g. Walk, Stat) where the
+// verity verdict is irrelevant.
+func (s *snapshotter) readLayerDmverity(id string) (*dmverity.DmverityMetadata, bool) {
+	path := s.layerDmverityPath(id)
+	if _, err := os.Stat(path); err != nil {
+		return nil, false
+	}
+	m, err := dmverity.ReadMetadataFromPath(path)
+	if err != nil {
+		log.G(context.Background()).WithError(err).WithField("path", path).
+			Warn("erofs snapshotter: malformed layer.dmverity sidecar; treating as absent")
+		return nil, false
+	}
+	return m, true
+}
+
 func (s *snapshotter) fsMetaPath(id string) string {
 	return filepath.Join(s.root, "snapshots", id, "fsmeta.erofs")
+}
+
+// rawDevicePath returns the path for a raw device blob stored inside a
+// snapshot directory.  index is the device slot (0-based position of the
+// device-role layer in the contiguous run of role=device layers preceding
+// the consuming EROFS metadata layer).
+//
+// Raw device blobs are produced for any layer carrying the descriptor
+// annotation org.erofs.role=device (erofs-image-spec §7, §10.2).  The
+// blob is the decompressed payload of the source layer (tar+zstd,
+// octet-stream, …) and the snapshotter passes its path to the
+// consuming EROFS mount via the device= option.
+func (s *snapshotter) rawDevicePath(id string, index int) string {
+	return filepath.Join(s.root, "snapshots", id, fmt.Sprintf("device.%d.raw", index))
+}
+
+// collectRawDevices returns the paths to all device.*.raw files in the
+// snapshot directory for id, in ascending index order.  The returned slice
+// is empty when no raw devices are present.
+func (s *snapshotter) collectRawDevices(id string) []string {
+	var devs []string
+	for i := 0; ; i++ {
+		p := s.rawDevicePath(id, i)
+		if _, err := os.Stat(p); err != nil {
+			break
+		}
+		devs = append(devs, p)
+	}
+	return devs
+}
+
+// lazyMount returns the block mount for a lazily-ingested snapshot, or false
+// when the snapshot carries no layer.indexed marker.
+func (s *snapshotter) lazyMount(id string) (mount.Mount, bool, error) {
+	blobDigest, ok := s.readLayerIndexed(id)
+	if !ok {
+		return mount.Mount{}, false, nil
+	}
+	// Detect stale lazy snapshots: layer.indexed exists but the block-cache
+	// backing file was removed by GC.  The backing file is created by
+	// cache.Attach on first mount, so it is absent for both fresh lazy pulls
+	// and stale states.  If the cache directory exists the blob was
+	// previously attached (Attach creates the dir), so a missing backing
+	// file means the cache was cleaned up.
+	backingFile := cache.BackingFilePath(s.cacheRoot, digest.Digest(blobDigest))
+	if _, err := os.Stat(filepath.Dir(backingFile)); err == nil {
+		if _, err := os.Stat(backingFile); err != nil {
+			return mount.Mount{}, false, fmt.Errorf(
+				"lazy snapshot %s is stale: the block cache for %s was removed by GC "+
+					"(run 'ctr image rm <image> && ctr image pull --lazy <image>' to restore)", id, blobDigest)
+		}
+	}
+	return s.newBlockMount(id, blobDigest), true, nil
 }
 
 // lowerPath returns the path to mount a snapshot's layer blob from, wherever it
@@ -344,7 +464,12 @@ func (s *snapshotter) layerDevices(id string, src blobSource) ([]string, error) 
 	if !src.owned() {
 		return nil, nil
 	}
-	return erofsutils.LayerDevices(filepath.Dir(s.layerBlobPath(id)))
+	devices, err := erofsutils.LayerDevices(filepath.Dir(s.layerBlobPath(id)))
+	if err != nil {
+		return nil, err
+	}
+	// Include any role=device blobs stored alongside this snapshot.
+	return append(devices, s.collectRawDevices(id)...), nil
 }
 
 // parentInfos returns the info of every ancestor of the snapshot described by
@@ -401,9 +526,24 @@ func (s *snapshotter) mountFsMeta(snap storage.Snapshot, parents []snapshots.Inf
 		Options: []string{"ro", "loop"},
 	}
 	for j := len(snap.ParentIDs) - 1; j >= id; j-- {
+		pid := snap.ParentIDs[j]
+		// A lazily-ingested layer is served by a block mount and cannot be
+		// addressed as a device of the merged fsmeta.
+		if _, ok := s.readLayerIndexed(pid); ok {
+			return mount.Mount{}, false, nil
+		}
+		// A layer carrying org.erofs.role=device (erofs-image-spec §7,
+		// §10.2) contributes its device.*.raw files instead of a layer
+		// blob.
+		if rawDevs := s.collectRawDevices(pid); len(rawDevs) > 0 {
+			for _, db := range rawDevs {
+				m.Options = append(m.Options, "device="+db)
+			}
+			continue
+		}
 		// The flattened layers are addressed by device. Each device path has to
 		// be resolved to where that layer's blob is stored.
-		path, devices, err := s.lowerPath(snap.ParentIDs[j], parents[j])
+		path, devices, err := s.lowerPath(pid, parents[j])
 		if err != nil {
 			return mount.Mount{}, false, err
 		}
@@ -456,6 +596,31 @@ func (s *snapshotter) applyDmverityPolicy(layerBlob string) (string, error) {
 	return "", nil
 }
 
+// newBlockMount builds a block mount for one lazy parent.  `snapID` is
+// the snapshotter-internal ID of the snapshot whose lazy marker
+// produced `blobDigest`; it is consulted to pick up an optional
+// `layer.dmverity` sidecar (written by the differ when the source
+// descriptor carries org.erofs.dmverity.* annotations).  When the
+// sidecar is present the verity params are appended as
+// dmverity-roothash/hashoffset/blocksize options; the block handler
+// then HARD-FAILS the mount if it cannot honour them (Q4: secure
+// default).
+func (s *snapshotter) newBlockMount(snapID, blobDigest string) mount.Mount {
+	backingFile := cache.BackingFilePath(s.cacheRoot, digest.Digest(blobDigest))
+	extraOpts := []string{
+		"blockid=" + blobDigest,
+		"fill=sparse",
+	}
+	if v, ok := s.readLayerDmverity(snapID); ok {
+		extraOpts = append(extraOpts, blockplugin.DmVerityOpts(blockplugin.DmVerityOptions{
+			RootHash:   v.RootHash,
+			HashOffset: v.HashOffset,
+			BlockSize:  v.BlockSize,
+		})...)
+	}
+	return blockplugin.NewBlockMount(backingFile, extraOpts...)
+}
+
 // createErofsMount creates a mount specification for an EROFS layer and the
 // data devices its blob addresses, in device order. Applies dmverityMode policy
 // to the blob and to each device and passes it to the mount handler.
@@ -494,6 +659,16 @@ func (s *snapshotter) parentMounts(snap storage.Snapshot, parents []snapshots.In
 	}
 	mounts := make([]mount.Mount, 0, len(snap.ParentIDs))
 	for i := range snap.ParentIDs {
+		// Lazy-ingest parents are mounted via the block mount handler, which
+		// attaches a loop device over the sparse cache file and mounts EROFS
+		// from there.
+		if m, ok, err := s.lazyMount(snap.ParentIDs[i]); err != nil {
+			return nil, err
+		} else if ok {
+			mounts = append(mounts, m)
+			continue
+		}
+
 		// If a merged fsmeta is valid for this layer, skip the remaining bottom layers.
 		// Why? Because bottom layers have been flattened with the thin fsmeta.
 		m, ok, err := s.mountFsMeta(snap, parents, i)
@@ -629,6 +804,17 @@ func (s *snapshotter) overlayMounts(snap storage.Snapshot, info snapshots.Info, 
 
 func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info, parents []snapshots.Info) ([]mount.Mount, error) {
 	if len(snap.ParentIDs) == 0 {
+		// A lazily-ingested layer is served by a block mount; the block
+		// mount handler attaches the cache and mounts EROFS over a loop
+		// device.
+		if m, ok, err := s.lazyMount(snap.ID); err != nil {
+			return nil, err
+		} else if ok {
+			if snap.Kind != snapshots.KindView {
+				return nil, fmt.Errorf("only works for snapshots.KindView on a committed snapshot")
+			}
+			return []mount.Mount{m}, nil
+		}
 		// A recorded blob that does not resolve is an error here too (see
 		// resolveBlob): falling through would hand out a writable mount for a
 		// layer the snapshotter has already reported complete.
@@ -700,6 +886,11 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info, parents
 		if len(parents) != 1 {
 			return nil, fmt.Errorf("got %d parent infos for 1 parent of snapshot %s: %w",
 				len(parents), snap.ID, errdefs.ErrInvalidArgument)
+		}
+		if m, ok, err := s.lazyMount(snap.ParentIDs[0]); err != nil {
+			return nil, err
+		} else if ok {
+			return []mount.Mount{m}, nil
 		}
 		layerBlob, devices, err := s.lowerPath(snap.ParentIDs[0], parents[0])
 		if err != nil {
@@ -835,7 +1026,13 @@ func (s *snapshotter) createSnapshot(ctx context.Context, kind snapshots.Kind, k
 				}
 			}
 
-			if mappedUID != -1 && mappedGID != -1 {
+			if mappedUID != -1 && mappedGID != -1 && os.Getuid() == 0 {
+				// Chown the upper dir to the mapped host uid/gid so the
+				// container can write through overlay.  When running
+				// unprivileged the upper dir is already owned by the current
+				// user; fuse-overlayfs handles ownership via the user
+				// namespace, so no explicit chown is needed (and it would
+				// fail with EPERM anyway).
 				if err := os.Lchown(filepath.Join(td, "fs"), mappedUID, mappedGID); err != nil {
 					return fmt.Errorf("failed to chown: %w", err)
 				}
@@ -995,6 +1192,25 @@ func (s *snapshotter) Commit(ctx context.Context, name, key string, opts ...snap
 	// keeps the record of where its blob is.
 	if private := privateLabels(info.Labels); len(private) > 0 {
 		opts = append(opts, snapshots.WithLabels(private))
+	}
+
+	// If a lazy-ingest marker exists, this snapshot was populated by the
+	// lazy-EROFS path (layer.indexed was written by the differ).  Skip the
+	// normal layer.erofs conversion: the block mount handler serves the
+	// bytes from the indexed content store on demand.
+	//
+	// The snapshot also gets a forward GC reference to the indexed blob so
+	// the indexed store entry is not collected while this snapshot is alive.
+	if blobDigest, ok := s.readLayerIndexed(id); ok {
+		opts = append(opts, snapshots.WithLabels(map[string]string{
+			"containerd.io/gc.ref.content-index": blobDigest,
+		}))
+		return s.ms.WithTransaction(ctx, true, func(ctx context.Context) error {
+			if _, err := storage.CommitActive(ctx, key, name, snapshots.Usage{}, opts...); err != nil {
+				return fmt.Errorf("failed to commit snapshot %s: %w", key, err)
+			}
+			return nil
+		})
 	}
 
 	// A populated blob is committed as it is: nothing needs conversion and the

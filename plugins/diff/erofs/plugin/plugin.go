@@ -17,12 +17,14 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/containerd/platforms"
 	"github.com/containerd/plugin"
 	"github.com/containerd/plugin/registry"
 
+	contentindex "github.com/containerd/containerd/v2/core/content/index"
 	"github.com/containerd/containerd/v2/core/metadata"
 	"github.com/containerd/containerd/v2/internal/dmverity"
 	"github.com/containerd/containerd/v2/internal/erofsutils"
@@ -30,7 +32,7 @@ import (
 	"github.com/containerd/containerd/v2/plugins/diff/erofs"
 )
 
-// Config represents configuration for the erofs plugin.
+// Config represents configuration for the erofs differ plugin.
 type Config struct {
 	// UseMkfs builds EROFS layers with mkfs.erofs from erofs-utils instead of
 	// the built-in Go converter. The differ is disabled when mkfs.erofs is
@@ -46,8 +48,7 @@ type Config struct {
 	// for tar content without extracting the tar
 	EnableTarIndex bool `toml:"enable_tar_index"`
 
-	// EnableDmverity enables dm-verity formatting for EROFS layers
-	// Linux only
+	// EnableDmverity enables dm-verity formatting for EROFS layers (Linux only).
 	EnableDmverity bool `toml:"enable_dmverity"`
 }
 
@@ -63,6 +64,8 @@ func init() {
 		Requires: []plugin.Type{
 			plugins.MetadataPlugin,
 		},
+		// ContentIndexPlugin is optional: when present the differ can detect
+		// lazy-ingested layers and write layer.indexed instead of extracting.
 		Config: &Config{},
 		InitFn: func(ic *plugin.InitContext) (any, error) {
 			config := ic.Config.(*Config)
@@ -85,7 +88,7 @@ func init() {
 			p := platforms.DefaultSpec()
 			p.OS = "linux"
 			ic.Meta.Platforms = append(ic.Meta.Platforms, p)
-			// Select this differ for EROFS native images by default
+			// Select this differ for EROFS native images by default.
 			p.OSFeatures = []string{"erofs"}
 			ic.Meta.Platforms = append(ic.Meta.Platforms, p)
 			cs := md.(*metadata.DB).ContentStore()
@@ -111,7 +114,22 @@ func init() {
 				opts = append(opts, erofs.WithDmverity())
 			}
 
+			// Wire the indexed content store into the differ when it is
+			// available.  This lets the differ detect lazy-ingested layers
+			// (written by the transfer service with Lazy=true) and write a
+			// layer.indexed marker instead of re-extracting the blob.
+			idxRaw, err := ic.GetSingle(plugins.ContentIndexPlugin)
+			if err != nil && !errors.Is(err, plugin.ErrPluginNotFound) {
+				return nil, fmt.Errorf("erofs differ: look up content index plugin: %w", err)
+			}
+			if idxRaw != nil {
+				if is, ok := idxRaw.(contentindex.Store); ok {
+					opts = append(opts, erofs.WithIndexStore(is))
+				}
+			}
+
 			return erofs.NewErofsDiffer(cs, opts...), nil
 		},
 	})
 }
+

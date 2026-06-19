@@ -19,6 +19,7 @@ package plugin
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"github.com/containerd/platforms"
 	"github.com/containerd/plugin"
@@ -136,6 +137,15 @@ func init() {
 			if len(config.LayerContentCaches) > 0 {
 				opts = append(opts, erofs.WithLayerContentCaches(config.LayerContentCaches...))
 			}
+
+			// Compute the cache root by convention so we do not have to
+			// declare a plugin dependency on io.containerd.cache.v1 (which
+			// would form a cycle: snapshotter -> cache -> content-index ->
+			// metadata -> snapshotter).  The cache plugin uses the same
+			// convention so both sides agree on the backing-file path
+			// without a runtime hand-off.
+			cacheRoot := filepath.Join(filepath.Dir(root), "io.containerd.cache.v1.local", "blobs")
+			opts = append(opts, erofs.WithCacheRoot(cacheRoot))
 
 			// Don't bother supporting overlay's slow_chown, only RemapIDs
 			ic.Meta.Capabilities = append(ic.Meta.Capabilities, capaOnlyRemapIDs)

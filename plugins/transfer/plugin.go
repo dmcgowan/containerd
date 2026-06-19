@@ -19,6 +19,7 @@ package transfer
 import (
 	"errors"
 	"fmt"
+	"runtime"
 
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
@@ -97,6 +98,32 @@ func init() {
 			}
 			lc.RegistryConfigPath = config.RegistryConfigPath
 			lc.DuplicationSuppressor = kmutex.New()
+
+			// Wire the indexed content store when it is available.
+			// This enables UnpackConfiguration.Lazy for formats that support it
+			// (currently: EROFS layers with org.erofs.chunk-index.range).
+			idxRaw, err := ic.GetSingle(plugins.ContentIndexPlugin)
+			if err != nil && !errors.Is(err, plugin.ErrPluginNotFound) {
+				return nil, fmt.Errorf("transfer: look up content index plugin: %w", err)
+			}
+			if idxRaw != nil {
+				if is, ok := idxRaw.(local.LazyIndexStore); ok {
+					lc.IndexStore = is
+				}
+			}
+
+			// Wire the cache warmer when available so lazy pulls trigger
+			// background chunk population.  Optional: cache is only
+			// registered on Linux where the kernel mount path exists.
+			cacheRaw, err := ic.GetSingle(plugins.CachePlugin)
+			if err != nil && !errors.Is(err, plugin.ErrPluginNotFound) {
+				return nil, fmt.Errorf("transfer: look up cache plugin: %w", err)
+			}
+			if cacheRaw != nil {
+				if w, ok := cacheRaw.(local.LazyCacheWarmer); ok {
+					lc.CacheWarmer = w
+				}
+			}
 
 			return local.NewTransferService(ms.ContentStore(), metadata.NewImageStore(ms), lc), nil
 		},
@@ -290,10 +317,18 @@ type unpackConfiguration struct {
 }
 
 func defaultConfig() *transferConfig {
+	// Default to all available CPUs for concurrent unpacks. EROFS layers
+	// require full decompression (zstd → raw EROFS image) before the kernel
+	// can mount them; running decompression in parallel across layers
+	// significantly reduces total unpack time for multi-layer images.
+	// Each concurrent unpack uses ~2× the uncompressed layer size in memory
+	// (read buffer + write buffer), so cap at NumCPU to avoid OOM on small
+	// machines while still getting full parallelism on typical servers.
+	maxUnpacks := max(runtime.NumCPU(), 2)
 	return &transferConfig{
 		MaxConcurrentDownloads:      3,
 		MaxConcurrentUploadedLayers: 3,
-		MaxConcurrentUnpacks:        1,
+		MaxConcurrentUnpacks:        maxUnpacks,
 		CheckPlatformSupported:      false,
 	}
 }

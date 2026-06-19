@@ -32,7 +32,7 @@ func (s *erofsDiff) getDmverityOptions() *dmverity.DmverityOptions {
 	opts := dmverity.DefaultDmverityOptions()
 
 	// Tar index mode requires 512-byte blocks because:
-	// 1. EROFS tar index mode uses 512-byte metadata blocks
+	// 1. EROFS tar index mode uses 512-byte metadata blocks (mkfs.erofs --tar=i)
 	// 2. dm-verity sets the virtual block device logical_block_size to match the data block size
 	// 3. EROFS requires its block size (512) to be >= the underlying block device's logical_block_size
 	// Using 4096-byte dm-verity blocks would set logical_block_size=4096, causing EROFS sb_set_blocksize(512) to fail
@@ -42,11 +42,23 @@ func (s *erofsDiff) getDmverityOptions() *dmverity.DmverityOptions {
 	}
 	// Regular mode uses the default 4096-byte blocks (standard page size)
 
+	// Format without an on-disk superblock, matching the rest of the
+	// stack (see internal/erofsutils.VerityWriter and internal/dmverity.Open):
+	// every parameter is carried in the .dmverity sidecar, so the superblock
+	// is redundant and is not emitted.
+	opts.NoSuperblock = true
+
 	return opts
 }
 
 // formatDmverityLayer formats an EROFS layer with a dm-verity hash tree using
 // the differ's configured options.
 func (s *erofsDiff) formatDmverityLayer(ctx context.Context, layerBlobPath string) error {
+	// FormatLayer already branches correctly on opts.NoSuperblock (which
+	// getDmverityOptions always sets true here), including persisting
+	// opts.DataBlockSize into the .dmverity sidecar's BlockSize field —
+	// required since a no-superblock opener has no on-disk superblock to
+	// read the block size back from otherwise (e.g. tar-index mode uses
+	// 512 instead of the 4096 default; see getDmverityOptions above).
 	return dmverity.FormatLayer(ctx, layerBlobPath, s.getDmverityOptions())
 }
