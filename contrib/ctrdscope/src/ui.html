@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ctrdscope — containerd log inspector</title>
+<style>
+  :root {
+    --bg:#0d1117; --surface:#161b22; --border:#30363d;
+    --text:#c9d1d9; --dim:#8b949e;
+    --empty:#21262d;
+    --warm:#1f6feb;
+    --downloading:#d29922;
+    --filled:#2ea043;
+    --header:#58a6ff;
+    --pill:#0d1117;
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--text); font-family:'Segoe UI',system-ui,monospace; padding:16px 20px 60px; }
+  h1 { color:var(--header); font-size:1.05rem; margin-bottom:6px; display:flex; align-items:center; gap:8px; }
+  h1 .dot { width:8px;height:8px;border-radius:50%;background:var(--filled);animation:pulse 2s infinite; }
+  @keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
+  .subtitle { color:var(--dim); font-size:.78rem; margin-bottom:14px; }
+  .legend { display:flex; gap:14px; margin-bottom:14px; font-size:.78rem; color:var(--dim); flex-wrap:wrap; }
+  .legend span { display:flex; align-items:center; gap:5px; }
+  .legend .sw { width:12px;height:12px;border-radius:2px; }
+  .blobs { display:flex; flex-direction:column; gap:22px; }
+  .blob { background:var(--surface); border:1px solid var(--border); border-radius:8px; padding:14px; }
+  .blob-header { display:flex; justify-content:space-between; align-items:baseline; margin-bottom:6px; flex-wrap:wrap; gap:8px; }
+  .blob-digest { font-family:monospace; font-size:.85rem; color:var(--header); }
+  .blob-stats { font-size:.78rem; color:var(--dim); display:flex; gap:12px; flex-wrap:wrap; }
+  .stat-val { font-weight:600; }
+  .stat-dl  { color:var(--downloading); }
+  .stat-wm  { color:var(--warm); }
+  .stat-ok  { color:var(--filled); }
+  .stat-er  { color:#f85149; }
+  .pbar { height:3px; background:var(--empty); border-radius:2px; margin-bottom:10px; overflow:hidden; }
+  .pbar-fill { height:100%; background:var(--filled); border-radius:2px; transition:width .3s; }
+  .section-label { font-size:.7rem; color:var(--dim); text-transform:uppercase;
+    letter-spacing:.06em; margin:10px 0 5px; }
+  .grid { line-height:0; }
+  .c { display:inline-block; width:10px; height:10px; margin:1px; border-radius:2px; transition:background .15s; }
+  .c.e { background:var(--empty); }
+  .c.w { background:var(--warm); }
+  .c.d { background:var(--downloading); }
+  .c.f { background:var(--filled); }
+  .access-wrap { position:relative; width:100%; height:8px; margin:2px 0 8px; border-radius:2px; overflow:hidden; background:var(--empty); }
+  .access-canvas { display:block; width:100%; height:8px; image-rendering:pixelated; }
+  .density-wrap { position:relative; width:100%; height:20px; margin:4px 0; border-radius:3px; overflow:hidden; background:var(--empty); }
+  .density-canvas { display:block; width:100%; height:20px; image-rendering:pixelated; }
+  .density-legend { font-size:.66rem; color:var(--dim); margin-top:1px; display:flex; justify-content:space-between; }
+  .path-line { font-family:monospace; font-size:.66rem; color:var(--dim); margin-top:4px; word-break:break-all; }
+  .badge { display:inline-block; font-size:.65rem; padding:1px 6px; border-radius:9px;
+    background:var(--pill); border:1px solid var(--border); color:var(--dim);
+    text-transform:uppercase; letter-spacing:.04em; }
+  .badge.active { color:#fff; background:var(--downloading); border-color:var(--downloading); }
+  .blob-close { background:transparent; border:1px solid var(--border); color:var(--dim);
+    font-family:monospace; font-size:.85rem; line-height:1; cursor:pointer;
+    width:22px; height:22px; border-radius:11px; padding:0;
+    display:inline-flex; align-items:center; justify-content:center;
+    transition:background .15s, color .15s, border-color .15s; }
+  .blob-close:hover { background:#f8514922; color:#f85149; border-color:#f85149; }
+  .blob-close:focus { outline:none; border-color:var(--header); }
+  .meta-note { font-size:.68rem; color:var(--dim); margin-top:2px; }
+  .empty-msg { color:var(--dim); font-size:.85rem; text-align:center; padding:48px 0; }
+  .status-bar { position:fixed; bottom:0; left:0; right:0; background:var(--surface);
+    border-top:1px solid var(--border); padding:5px 16px;
+    font-size:.72rem; color:var(--dim); display:flex; justify-content:space-between; align-items:center; gap:14px; }
+  .status-bar .trace-meta { font-family:monospace; color:var(--dim); white-space:nowrap;
+    overflow:hidden; text-overflow:ellipsis; }
+  .status-bar .trace-meta .ev { color:var(--filled); font-weight:600; }
+  .status-bar .trace-meta .path { color:var(--header); }
+  code { font-family:monospace; background:#0d1117; padding:1px 5px; border-radius:3px; font-size:.85em; }
+</style>
+</head>
+<body>
+<h1><span class="dot"></span> ctrdscope</h1>
+<div class="subtitle">Live event inspector for containerd logs. State derived purely from the log file —
+no cache polling, no daemon RPCs.</div>
+<div class="legend">
+  <span><span class="sw" style="background:var(--empty)"></span>chunk: empty</span>
+  <span><span class="sw" style="background:var(--warm)"></span>warming (bg)</span>
+  <span><span class="sw" style="background:var(--downloading)"></span>downloading (fg)</span>
+  <span><span class="sw" style="background:var(--filled)"></span>filled</span>
+  <span style="border-left:1px solid var(--border);padding-left:14px">
+    <span class="sw" style="background:var(--downloading)"></span>fanotify access</span>
+</div>
+<div id="blobs" class="blobs">
+  <div class="empty-msg">Waiting for events…<br>
+    run <code>ctr image pull --lazy &lt;image&gt;</code> then <code>ctr run --snapshotter erofs …</code><br>
+    or check <code>--log</code> points at a containerd log file.</div>
+</div>
+<div class="status-bar">
+  <span id="status">connecting…</span>
+  <span class="trace-meta" id="trace-meta" title=""></span>
+  <span id="ts"></span>
+</div>
+<script>
+const CHUNK_CLASSES = ['e','w','d','f'];
+const blobEls = {};
+
+function esc(s){ return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+function fmtBytes(n){
+  if(!n) return '?';
+  if(n<1024) return n+'B';
+  if(n<1048576) return (n/1024).toFixed(1)+'KiB';
+  if(n<1073741824) return (n/1048576).toFixed(1)+'MiB';
+  return (n/1073741824).toFixed(2)+'GiB';
+}
+
+function renderGrid(container, data){
+  const n = data.length;
+  if(container.children.length !== n){
+    container.innerHTML = '';
+    for(let i=0;i<n;i++){
+      const c=document.createElement('span');
+      c.className = 'c '+CHUNK_CLASSES[data[i]||0];
+      c.title = 'chunk '+i;
+      container.appendChild(c);
+    }
+  } else {
+    const kids = container.children;
+    for(let i=0;i<n;i++){
+      const want = 'c '+CHUNK_CLASSES[data[i]||0];
+      if(kids[i].className!==want) kids[i].className=want;
+    }
+  }
+}
+
+// Density strip — render the 512-cell sparse density (4 KiB block
+// granularity).  density[i] ∈ [0,1] = fraction of bytes in that slice
+// of the data file that are allocated on disk (populated by the
+// background poller via SEEK_DATA / SEEK_HOLE).
+function renderDensity(el, density){
+  let c = el.querySelector('canvas.density-canvas');
+  if(!c){
+    c = document.createElement('canvas');
+    c.className = 'density-canvas';
+    c.width = 512;
+    c.height = 20;
+    el.querySelector('.density-wrap').appendChild(c);
+  }
+  const n = (density && density.length) ? density.length : 0;
+  if(c.width !== n && n > 0){ c.width = n; }
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if(n <= 0) return;
+  for(let i=0;i<n;i++){
+    const d = density[i] || 0;
+    const alpha = d > 0 ? (0.12 + 0.88 * d) : 0.06;
+    ctx.fillStyle = 'rgba(56,139,253,'+alpha.toFixed(2)+')';
+    ctx.fillRect(i, 0, 1, c.height);
+  }
+}
+
+// Access overlay — paint a fanotify access HEATMAP across the same
+// coordinate system as the density strip above so the two strips
+// line up.  Each cell's colour intensity is proportional to how
+// many fanotify events touched that slice of the file: a region hit
+// once is a faint orange; a region hammered hundreds of times
+// glows.  This is the answer to "just show me where the notifies
+// have occurred", with hot spots becoming visually obvious.
+//
+// We use the live data-file size (sparseSize) as the X-axis
+// denominator when available, falling back to the running max
+// offset observed so something renders even before the sparse
+// poller's first tick lands.
+function renderAccess(el, ranges, fileSize){
+  let c = el.querySelector('canvas.access-canvas');
+  if(!c){
+    c = document.createElement('canvas');
+    c.className = 'access-canvas';
+    c.width = 512;
+    c.height = 8;
+    el.querySelector('.access-wrap').appendChild(c);
+  }
+  const ctx = c.getContext('2d');
+  ctx.clearRect(0, 0, c.width, c.height);
+  if(!ranges || !ranges.length) return;
+  let denom = fileSize || 0;
+  if(!denom){ for(const [off, end] of ranges){ if(end>denom) denom=end; } }
+  if(denom<=0) return;
+
+  // Bucket every range into per-pixel hit counts.  A canvas pixel
+  // along X represents `denom / c.width` bytes of file content; a
+  // range that spans M pixels contributes 1 to each of those
+  // M cells.  We then colour each cell by sqrt(count)/sqrt(max)
+  // — sqrt compresses the dynamic range so a few outliers don't
+  // wash out everything else (regions with 1 vs 4 vs 100 hits stay
+  // visually distinguishable).
+  const w = c.width;
+  const hits = new Uint32Array(w);
+  let maxHit = 0;
+  for(const [off, end] of ranges){
+    const x1 = Math.max(0, Math.floor(off / denom * w));
+    const x2 = Math.min(w, Math.ceil(end / denom * w));
+    for(let x = x1; x < x2; x++){
+      const v = ++hits[x];
+      if(v > maxHit) maxHit = v;
+    }
+    // Zero-length range still deserves a single-cell mark.
+    if(x2 === x1 && x1 < w){
+      const v = ++hits[x1];
+      if(v > maxHit) maxHit = v;
+    }
+  }
+  if(maxHit === 0) return;
+
+  const denomSqrt = Math.sqrt(maxHit);
+  for(let x = 0; x < w; x++){
+    const h = hits[x];
+    if(h === 0) continue;
+    // Floor of 0.18 keeps singletons visible; ceiling of 1.0 at
+    // the busiest cell.  Square-root scaling gives a perceptual
+    // map that's friendlier than raw linear.
+    const a = 0.18 + 0.82 * (Math.sqrt(h) / denomSqrt);
+    ctx.fillStyle = 'rgba(210,153,34,' + a.toFixed(3) + ')';
+    ctx.fillRect(x, 0, 1, c.height);
+  }
+}
+
+function renderBlob(blob){
+  let el = blobEls[blob.digest];
+  if(!el){
+    el = document.createElement('div');
+    el.className='blob';
+    el.innerHTML=
+      '<div class="blob-header">'+
+        '<span class="blob-digest">'+esc(blob.short)+' '+
+          '<span class="badge sup">supervisor</span> '+
+          '<span class="badge ev-badge" title="fanotify events captured into the live trace">0 events</span>'+
+        '</span>'+
+        '<span class="blob-stats">'+
+          '<span class="stat-ok">●&nbsp;<span class="stat-val filled-val">0</span> filled</span>'+
+          '<span class="stat-dl">↓&nbsp;<span class="stat-val dl-val">0</span> downloading</span>'+
+          '<span class="stat-wm">~&nbsp;<span class="stat-val wm-val">0</span> warming</span>'+
+          '<span class="stat-er">!&nbsp;<span class="stat-val er-val">0</span> denied</span>'+
+          '<button type="button" class="blob-close" title="Clear this blob from the view (does not delete files)" aria-label="Clear blob">×</button>'+
+        '</span>'+
+      '</div>'+
+      '<div class="pbar"><div class="pbar-fill" style="width:0%"></div></div>'+
+      '<div class="section-label">Chunk index (bitmap)</div>'+
+      '<div class="grid chunk-grid"></div>'+
+      '<div class="section-label" style="margin-top:8px">Sparse data file — 4 KiB block density'+
+        '&nbsp;<span class="density-size" style="font-weight:normal;text-transform:none;color:var(--dim);letter-spacing:0"></span></div>'+
+      '<div class="density-wrap"><canvas class="density-canvas" height="20"></canvas></div>'+
+      '<div class="density-legend"><span>0</span><span class="density-end-label"></span></div>'+
+      '<div class="section-label" style="margin-top:6px">Fanotify access &nbsp;<span class="access-count" style="font-weight:normal;text-transform:none;color:var(--dim);letter-spacing:0"></span></div>'+
+      '<div class="access-wrap"><canvas class="access-canvas" height="8"></canvas></div>'+
+      '<div class="meta-note meta-range"></div>'+
+      '<div class="path-line path-data"></div>'+
+      '<div class="path-line path-bitmap"></div>'+
+      '<div class="path-line path-index"></div>';
+    blobEls[blob.digest]=el;
+    document.getElementById('blobs').appendChild(el);
+    const em=document.querySelector('.empty-msg');
+    if(em) em.remove();
+
+    // × close: DELETE the blob from the tracker.  The next SSE
+    // snapshot will arrive without this digest, and applyState's
+    // diff loop will detach the DOM element.  Doesn't touch any
+    // files on disk — purely a UI/state clear, designed for
+    // running the same testenv across multiple workloads without
+    // tearing the daemon down.
+    const closeBtn = el.querySelector('.blob-close');
+    closeBtn.addEventListener('click', async (ev) => {
+      ev.stopPropagation();
+      closeBtn.disabled = true;
+      try {
+        const url = '/api/blobs/' + encodeURIComponent(blob.digest);
+        const r = await fetch(url, { method: 'DELETE' });
+        if (!r.ok && r.status !== 404) {
+          console.warn('clear failed', r.status, await r.text());
+          closeBtn.disabled = false;
+        }
+      } catch (e) {
+        console.warn('clear request error', e);
+        closeBtn.disabled = false;
+      }
+      // On success the SSE update removes the element; nothing
+      // more for us to do here.
+    });
+  }
+
+  el.querySelector('.filled-val').textContent = blob.present+'/'+blob.numChunks+' ('+blob.pct.toFixed(1)+'%)';
+  el.querySelector('.dl-val').textContent = blob.downloading;
+  el.querySelector('.wm-val').textContent = blob.warming;
+  el.querySelector('.er-val').textContent = blob.deniedErrors;
+  el.querySelector('.ev-badge').textContent = (blob.eventsCaptured||0)+' events';
+  el.querySelector('.pbar-fill').style.width = blob.pct+'%';
+
+  const sup = el.querySelector('.badge.sup');
+  if(blob.supervisorActive){
+    sup.classList.add('active');
+    sup.textContent = 'supervisor active';
+  } else {
+    sup.classList.remove('active');
+    sup.textContent = 'supervisor idle';
+  }
+
+  renderGrid(el.querySelector('.chunk-grid'), blob.chunks);
+  renderDensity(el, blob.sparseDensity);
+  renderAccess(el, blob.accessRanges, blob.sparseSize || blob.advertisedSize);
+
+  // Show "N ranges" next to the Fanotify access label so the user
+  // can see at a glance that the visualizer is alive — the orange
+  // stripes used to silently empty out after 60 s and there was no
+  // other affordance.
+  const ac = el.querySelector('.access-count');
+  if (ac) {
+    const n = (blob.accessRanges && blob.accessRanges.length) || 0;
+    ac.textContent = n > 0 ? (n + ' range' + (n === 1 ? '' : 's')) : '';
+  }
+
+  // Density size label.
+  const ds = el.querySelector('.density-size');
+  const de = el.querySelector('.density-end-label');
+  const liveSize = blob.sparseSize || blob.advertisedSize || 0;
+  if(liveSize > 0){
+    ds.textContent = fmtBytes(liveSize);
+    de.textContent = fmtBytes(liveSize);
+  } else {
+    ds.textContent = '';
+    de.textContent = '';
+  }
+
+  const note = el.querySelector('.meta-range');
+  if(blob.metaOff && blob.metaLen){
+    note.textContent = 'EROFS metadata range: '+fmtBytes(blob.metaOff)+' + '+fmtBytes(blob.metaLen);
+  } else {
+    note.textContent = '';
+  }
+
+  // Paths surfaced by cache_file_ready.
+  const pdata = el.querySelector('.path-data');
+  const pbm   = el.querySelector('.path-bitmap');
+  const pidx  = el.querySelector('.path-index');
+  pdata.textContent = blob.dataPath   ? ('data: '+blob.dataPath)         : '';
+  pbm.textContent   = blob.bitmapPath ? ('bitmap: '+blob.bitmapPath)     : '';
+  pidx.textContent  = blob.indexDigest? ('index_digest: '+blob.indexDigest) : '';
+}
+
+function applyState(json){
+  // Server emits the snapshot as { blobs: [...], meta: {...} }.
+  const data = json && json.blobs ? json.blobs : [];
+  const meta = (json && json.meta) || {};
+  // Drop any blob elements no longer present in the snapshot.
+  const seen = new Set(data.map(b => b.digest));
+  for(const dgst of Object.keys(blobEls)){
+    if(!seen.has(dgst)){
+      blobEls[dgst].remove();
+      delete blobEls[dgst];
+    }
+  }
+  data.forEach(renderBlob);
+
+  // Trace summary, terse: "1234 events → /path/to/trace.jsonl"
+  // (or "trace disabled" when the writer didn't open).
+  const tm = document.getElementById('trace-meta');
+  if(tm){
+    if(meta.tracePath){
+      const n = (meta.traceEvents||0).toLocaleString();
+      tm.innerHTML = '<span class="ev">'+n+'</span> events &nbsp;→&nbsp; <span class="path">'+esc(meta.tracePath)+'</span>';
+      tm.title = 'Live trace: '+meta.traceEvents+' events → '+meta.tracePath;
+    } else {
+      tm.textContent = 'trace disabled';
+      tm.title = 'no live trace writer (use --trace-out / re-enable with the default)';
+    }
+  }
+
+  if(data.length === 0){
+    // Re-show the help text when the user has cleared everything.
+    if(!document.querySelector('.empty-msg')){
+      const blobs = document.getElementById('blobs');
+      const div = document.createElement('div');
+      div.className = 'empty-msg';
+      div.innerHTML = 'No blobs in view. ' +
+        '<br>The trace continues to accumulate in the file; clearing only resets this UI.';
+      blobs.appendChild(div);
+    }
+  }
+}
+
+const evs = new EventSource('/events');
+evs.onopen = ()=>{ document.getElementById('status').textContent='connected'; };
+evs.onerror = ()=>{ document.getElementById('status').textContent='reconnecting…'; };
+evs.onmessage = e=>{
+  try{
+    applyState(JSON.parse(e.data));
+    document.getElementById('ts').textContent=new Date().toLocaleTimeString();
+  }catch(err){
+    console.error('parse error', err, e.data);
+  }
+};
+</script>
+</body>
+</html>

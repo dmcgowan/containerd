@@ -1,0 +1,45 @@
+[package]
+name = "ctrdscope"
+version = "0.1.0"
+edition = "2021"
+description = "Live event inspector for containerd logs (replaces lazy-viz; extensible to general containerd trace consumption)"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "ctrdscope"
+path = "src/main.rs"
+
+[dependencies]
+# Async runtime + HTTP.  Axum gives us SSE built-in via tower/hyper.
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "io-std", "time", "sync", "signal"] }
+axum = { version = "0.7", features = ["macros"] }
+tower-http = { version = "0.5", features = ["cors"] }
+
+# CLI args + (de)serialization.
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Streams for SSE.
+futures-util = "0.3"
+tokio-stream = { version = "0.1", features = ["sync"] }
+
+# Structured logging of the tool itself (the irony is intentional —
+# ctrdscope is, after all, a structured-log viewer).
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# anyhow for the tiny number of fallible top-level functions.
+anyhow = "1"
+
+# libc for SEEK_DATA / SEEK_HOLE in the sparse-file poller.  We rely
+# on platform-native lseek(2) semantics; this is a Linux-only contrib
+# in practice (matching the daemon's block mount handler).
+libc = "0.2"
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = 3

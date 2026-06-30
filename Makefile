@@ -84,6 +84,10 @@ CRICNIRELEASE=cri-containerd-cni-$(VERSION:v%=%)-${GOOS}-${GOARCH}
 PKG=github.com/containerd/containerd/v2
 
 # Project binaries.
+#
+# Note: the live log inspector (formerly bin/lazy-viz) has moved to
+# contrib/ctrdscope and is built via cargo, not the Go toolchain.  See
+# contrib/ctrdscope/README.md for build/run instructions.
 COMMANDS=ctr containerd containerd-stress
 MANPAGES=ctr.8 containerd.8 containerd-config.8 containerd-config.toml.5
 
