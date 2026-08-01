@@ -383,11 +383,14 @@ func (h *Handler) Mount(ctx context.Context, m coremount.Mount, mp string, _ []c
 		return coremount.ActiveMount{}, fmt.Errorf("block: dmverity-roothash given without dmverity-hashoffset (blockid=%s)", blockID)
 	}
 	if verityRequested {
+		// NOTE: verity is currently only honoured on the eager path and is
+		// disabled on the lazy path (see the lazy block below).  A missing
+		// dm_verity module is therefore not fatal here — if the lazy path is
+		// taken, verity is skipped anyway; if the eager path activates verity
+		// it will surface its own error.  Log for visibility only.
 		if supported, serr := dmverity.IsSupported(); !supported {
-			if serr == nil {
-				serr = fmt.Errorf("dm_verity kernel module not loaded")
-			}
-			return coremount.ActiveMount{}, fmt.Errorf("block: dmverity requested but unavailable: %w (blockid=%s)", serr, blockID)
+			log.G(ctx).WithField("block", blockID).WithError(serr).
+				Warn("block: dm-verity requested but the kernel module is unavailable; verity will not be enforced")
 		}
 	}
 
@@ -481,6 +484,19 @@ func (h *Handler) Mount(ctx context.Context, m coremount.Mount, mp string, _ []c
 	// mount fails), release the supervisor and fall through to EnsureAll.
 	if isFanotifyPreContentSupported() && !handle.AllPresent() {
 		log.G(ctx).WithField("block", blockID).Info("[lazy-viz] block_mount_lazy_start")
+
+		// dm-verity is not supported on the lazy path: reads through
+		// dm-verity → loop bypass the fanotify pre-content hook, and an
+		// unfilled block fails the hash (EIO). The lazy path mounts the
+		// file-backed EROFS directly; verity is not enforced.
+		if verityRequested {
+			log.G(ctx).WithFields(log.Fields{
+				"block":       blockID,
+				"hash_offset": verityHashOffset,
+			}).Warn("block: dm-verity is not supported on the lazy path (see contrib/designs/lazy-erofs-dmverity.md); mounting WITHOUT integrity verification")
+			verityRequested = false
+			verityRoot = ""
+		}
 
 		// Steps 1–2 (SB + metadata pre-fill) are run once per blockID per
 		// process lifetime.  A single image activation triggers two Mount()

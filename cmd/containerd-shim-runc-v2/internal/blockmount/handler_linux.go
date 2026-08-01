@@ -189,11 +189,27 @@ func (h *Handler) mount(ctx context.Context, m *apitypes.Mount, rootfs, mdir str
 		return fmt.Errorf("block mount missing blockid= option (source=%s)", backingFile)
 	}
 
-	// Verity hard-fail policy (Q4): present-but-broken verity is fatal.
 	verityRequested := verityRoot != ""
 	if verityRequested && verityHashOffset == 0 {
 		return fmt.Errorf("block mount: dmverity-roothash given without dmverity-hashoffset (blockid=%s)", blockID)
 	}
+
+	// STOPGAP: dm-verity is incompatible with the lazy (fill=sparse) path.
+	// dm-verity verifies blocks synchronously at read time, so an unfilled
+	// sparse block fails the hash before the fanotify supervisor can fill it
+	// → container reads return EIO.  Until the lazy+verity design lands (see
+	// contrib/designs/lazy-erofs-dmverity.md), disable verity on the lazy
+	// path and mount the fanotify-supervised EROFS without integrity
+	// verification.  Verity still applies on the full-fill path below.
+	if verityRequested && fillSparse {
+		log.G(ctx).WithFields(log.Fields{
+			"blockid":     blockID,
+			"hash_offset": verityHashOffset,
+		}).Warn("block mount: dm-verity is not supported on the lazy path (see contrib/designs/lazy-erofs-dmverity.md); mounting WITHOUT integrity verification")
+		verityRequested = false
+		verityRoot = ""
+	}
+
 	if verityRequested {
 		if supported, serr := dmverity.IsSupported(); !supported {
 			if serr == nil {
