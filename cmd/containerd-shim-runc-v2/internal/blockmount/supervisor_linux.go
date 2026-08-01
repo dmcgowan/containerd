@@ -1,3 +1,5 @@
+//go:build linux
+
 /*
    Copyright The containerd Authors.
 
@@ -13,8 +15,6 @@
    See the License for the specific language governing permissions and
    limitations under the License.
 */
-
-//go:build linux
 
 package blockmount
 
@@ -45,16 +45,33 @@ import (
 // removes the fanotify mark and exits, leaving the mount as a plain
 // fully-populated filesystem with zero ongoing overhead.
 type supervisor struct {
-	mp         string
-	blockID    string
-	stream     blockcachev1.TTRPCBlockCache_FillClient
-	pb         *pageBitmap
-	fanotifyFd int
+	mp          string
+	backingFile string
+	blockID     string
+	stream      blockcachev1.TTRPCBlockCache_FillClient
+	pb          *pageBitmap
+	fanotifyFd  int
 
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	wg sync.WaitGroup
+
+	// closeFd guards unix.Close(fanotifyFd) so stop() and promote() may
+	// both run without double-closing it.
+	//
+	// NOTE: closing the fd does NOT reliably unblock a concurrent
+	// goroutine already parked in a blocking unix.Read/Poll on that same
+	// fd — this is ordinary Linux fd semantics (confirmed via a
+	// standalone repro: closing an fd from one goroutine while another
+	// is blocked in read() on it does not cause that read to return
+	// within any bounded time). eventLoop therefore never blocks
+	// indefinitely in the first place: it uses a short-timeout Poll (see
+	// eventLoop) so it always wakes up on its own to notice s.ctx.Done()
+	// or an EBADF/POLLNVAL on the next iteration after the fd is closed.
+	// closeFd exists only to make the close idempotent, not to interrupt
+	// anything in-flight.
+	closeFd sync.Once
 
 	// stats
 	eventsReceived atomic.Uint64
@@ -77,16 +94,32 @@ func newSupervisor(
 		return nil, fmt.Errorf("fanotify init: %w", err)
 	}
 
-	// Mark the mountpoint.
-	if err := unix.FanotifyMark(
-		fd,
-		unix.FAN_MARK_ADD|unix.FAN_MARK_MOUNT,
-		unix.FAN_PRE_ACCESS,
-		unix.AT_FDCWD,
-		mp,
-	); err != nil {
+	// Mark the backing file's inode, not the mountpoint. EROFS does not
+	// set SB_I_ALLOW_HSM, so a FAN_MARK_MOUNT (or any mark keyed on the
+	// EROFS mountpoint itself) unconditionally fails with EOPNOTSUPP —
+	// confirmed against a real kernel; see
+	// contrib/designs/lazy-erofs-dmverity.md. This mirrors the daemon's
+	// own daemonSupervisor (plugins/mount/block/supervisor_linux.go),
+	// which for the same reason marks the backing file's inode and mounts
+	// it file-backed rather than marking an EROFS mountpoint or a loop
+	// device. The mark persists by inode, so the fd used only to obtain
+	// it can be closed immediately after.
+	backingFd, err := unix.Open(backingFile, unix.O_RDONLY|unix.O_LARGEFILE, 0)
+	if err != nil {
 		unix.Close(fd)
-		return nil, fmt.Errorf("fanotify mark %s: %w", mp, err)
+		return nil, fmt.Errorf("open backing file %s: %w", backingFile, err)
+	}
+	markErr := unix.FanotifyMark(
+		fd,
+		unix.FAN_MARK_ADD|unix.FAN_MARK_INODE,
+		unix.FAN_PRE_ACCESS,
+		backingFd,
+		"",
+	)
+	unix.Close(backingFd)
+	if markErr != nil {
+		unix.Close(fd)
+		return nil, fmt.Errorf("fanotify mark inode %s: %w", backingFile, markErr)
 	}
 
 	// Build the page bitmap by stat-ing the backing file.
@@ -101,13 +134,14 @@ func newSupervisor(
 
 	sctx, cancel := context.WithCancel(ctx)
 	s := &supervisor{
-		mp:         mp,
-		blockID:    blockID,
-		stream:     stream,
-		pb:         pb,
-		fanotifyFd: fd,
-		ctx:        sctx,
-		cancel:     cancel,
+		mp:          mp,
+		backingFile: backingFile,
+		blockID:     blockID,
+		stream:      stream,
+		pb:          pb,
+		fanotifyFd:  fd,
+		ctx:         sctx,
+		cancel:      cancel,
 	}
 
 	// Start the Filled-message receiver goroutine.
@@ -124,7 +158,7 @@ func newSupervisor(
 // stop signals the supervisor to exit and waits for its goroutines.
 func (s *supervisor) stop() error {
 	s.cancel()
-	unix.Close(s.fanotifyFd)
+	s.closeFd.Do(func() { unix.Close(s.fanotifyFd) })
 	s.wg.Wait()
 	return nil
 }
@@ -176,14 +210,23 @@ func (s *supervisor) recvLoop() {
 // causing the event loop to exit.  After this the mount behaves identically
 // to a fully-populated non-lazy mount with no ongoing overhead.
 func (s *supervisor) promote() {
-	_ = unix.FanotifyMark(
-		s.fanotifyFd,
-		unix.FAN_MARK_REMOVE|unix.FAN_MARK_MOUNT,
-		unix.FAN_PRE_ACCESS,
-		unix.AT_FDCWD,
-		s.mp,
-	)
+	if backingFd, err := unix.Open(s.backingFile, unix.O_RDONLY|unix.O_LARGEFILE, 0); err == nil {
+		_ = unix.FanotifyMark(
+			s.fanotifyFd,
+			unix.FAN_MARK_REMOVE|unix.FAN_MARK_INODE,
+			unix.FAN_PRE_ACCESS,
+			backingFd,
+			"",
+		)
+		unix.Close(backingFd)
+	}
 	s.cancel()
+	// eventLoop's bounded Poll (see eventLoop) picks up s.ctx.Done()
+	// within one 200ms tick regardless of whether this Close is
+	// observed promptly, so we don't depend on the close itself to
+	// interrupt anything in-flight. closeFd just makes the close
+	// idempotent between promote() and a concurrently racing stop().
+	s.closeFd.Do(func() { unix.Close(s.fanotifyFd) })
 }
 
 // ── fanotify event loop ───────────────────────────────────────────────────────
@@ -206,15 +249,43 @@ type fanotifyInfoRange struct {
 func (s *supervisor) eventLoop() {
 	defer s.wg.Done()
 	buf := make([]byte, 4096+256)
+	pfd := []unix.PollFd{{Fd: int32(s.fanotifyFd), Events: unix.POLLIN}}
 
+	// We deliberately never block indefinitely in unix.Read: closing
+	// s.fanotifyFd from another goroutine (promote()/stop()) does NOT
+	// reliably unblock a concurrent thread's in-flight blocking read()
+	// on that fd — this is ordinary Linux fd semantics (confirmed via a
+	// standalone repro), not something specific to fanotify. Relying on
+	// that close to interrupt the read left this loop stuck forever
+	// once the mark was removed, hanging Unmount's wg.Wait() even
+	// though every chunk had been filled. Instead, mirror the daemon's
+	// daemonSupervisor: use a short-timeout Poll so the loop always
+	// wakes up on its own to re-check s.ctx.Done(), and only call the
+	// (fast, data-ready) Read once Poll reports POLLIN.
 	for {
-		select {
-		case <-s.ctx.Done():
+		if s.ctx.Err() != nil {
 			return
-		default:
 		}
 
-		n, err := unix.Read(s.fanotifyFd, buf)
+		pfd[0].Revents = 0
+		n, err := unix.Poll(pfd, 200) // 200ms — bounds worst-case shutdown latency
+		if err != nil {
+			if err == syscall.EINTR {
+				continue
+			}
+			return
+		}
+		if n == 0 {
+			continue // timeout: loop back and re-check ctx
+		}
+		if pfd[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 {
+			return
+		}
+		if pfd[0].Revents&unix.POLLIN == 0 {
+			continue
+		}
+
+		n, err = unix.Read(s.fanotifyFd, buf)
 		if err != nil {
 			if err == syscall.EINTR {
 				continue
