@@ -65,6 +65,18 @@ message Hello {
   // blockid is an opaque identifier for the block, typically a content digest
   // (e.g. "sha256:abc…") matching the blockid= option on the mount descriptor.
   string blockid = 1;
+  // namespace is the containerd namespace the block's content-index entry
+  // was ingested under.
+  //
+  // This is carried as application data, not ttrpc context metadata,
+  // because github.com/containerd/ttrpc's Client.NewStream does not
+  // propagate context metadata for streaming RPCs (only its unary
+  // dispatch path does, as of ttrpc v1.2.8/v1.2.9 — see the "TODO:
+  // metadata from context" in its client.go). Fill is a streaming RPC,
+  // so namespaces.WithNamespace(ctx, ns) on the shim's context alone is
+  // silently dropped before it ever reaches the daemon; sending it
+  // explicitly here is the reliable path.
+  string namespace = 2;
 }
 
 // FillRequest asks the daemon to ensure [offset, offset+length) is resident.

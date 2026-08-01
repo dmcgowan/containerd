@@ -37,6 +37,7 @@ import (
 	contentindex "github.com/containerd/containerd/v2/core/content/index"
 	"github.com/containerd/containerd/v2/core/content/index/cache"
 	"github.com/containerd/containerd/v2/core/content/index/provider"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/plugins"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
@@ -99,6 +100,16 @@ type service struct {
 	cache        cache.Cache
 }
 
+// NewService constructs a BlockCache ttrpc service directly from its
+// dependencies, bypassing the plugin registry. Intended for tests that need
+// a real BlockCache server (the same Fill-stream implementation the daemon
+// registers) without standing up a full containerd daemon — e.g. an
+// integration test exercising the shim's blockmount.Handler against a real
+// ttrpc endpoint.
+func NewService(indexStore contentindex.Store, contentStore content.Store, c cache.Cache) blockcache.TTRPCBlockCacheService {
+	return &service{indexStore: indexStore, contentStore: contentStore, cache: c}
+}
+
 func (s *service) RegisterTTRPC(srv *ttrpc.Server) error {
 	blockcache.RegisterTTRPCBlockCacheService(srv, s)
 	return nil
@@ -111,11 +122,24 @@ func (s *service) Fill(ctx context.Context, stream blockcache.TTRPCBlockCache_Fi
 	if err != nil {
 		return fmt.Errorf("blockcache: waiting for Hello: %w", err)
 	}
-	hello := first.Hello
+	hello := first.GetHello()
 	if hello == nil {
-		return fmt.Errorf("blockcache: first message must be Hello (got fill=%v filled=%v error=%v)", first.Fill, first.Filled, first.Error)
+		return fmt.Errorf("blockcache: first message must be Hello (got fill=%v filled=%v error=%v)", first.GetFill(), first.GetFilled(), first.GetError())
 	}
 	blockid := hello.GetBlockid()
+
+	// The namespace travels as Hello application data, not ttrpc context
+	// metadata: github.com/containerd/ttrpc's Client.NewStream does not
+	// propagate context metadata for streaming RPCs like Fill (see the
+	// matching comment in blockmount's openFillStream), so
+	// namespaces.NamespaceRequired(ctx) would fail here even though the
+	// shim's own context is namespaced. Rebuild a namespaced context from
+	// Hello for every subsequent call on this stream.
+	if hello.GetNamespace() == "" {
+		return fmt.Errorf("blockcache: Hello missing namespace (blockid=%s)", blockid)
+	}
+	ctx = namespaces.WithNamespace(ctx, hello.GetNamespace())
+
 	log.G(ctx).WithField("blockid", blockid).Debug("blockcache: Fill stream opened")
 
 	// Resolve the block in the indexed content store.
@@ -158,7 +182,7 @@ func (s *service) Fill(ctx context.Context, stream blockcache.TTRPCBlockCache_Fi
 	// Send initial Filled covering any already-resident ranges.
 	if filled := s.residentRanges(ctx, handle); len(filled) > 0 {
 		if err := stream.Send(&blockcache.FillMessage{
-			Filled: &blockcache.Filled{Ranges: filled},
+			Msg: &blockcache.FillMessage_Filled{Filled: &blockcache.Filled{Ranges: filled}},
 		}); err != nil {
 			return err
 		}
@@ -175,9 +199,9 @@ func (s *service) Fill(ctx context.Context, stream blockcache.TTRPCBlockCache_Fi
 			return fmt.Errorf("blockcache: recv: %w", err)
 		}
 
-		req := msg.Fill
+		req := msg.GetFill()
 		if req == nil {
-			log.G(ctx).WithField("blockid", blockid).Warnf("blockcache: unexpected message type on Fill stream (hello=%v filled=%v error=%v)", msg.Hello, msg.Filled, msg.Error)
+			log.G(ctx).WithField("blockid", blockid).Warnf("blockcache: unexpected message type on Fill stream (hello=%v filled=%v error=%v)", msg.GetHello(), msg.GetFilled(), msg.GetError())
 			continue
 		}
 
@@ -189,7 +213,7 @@ func (s *service) Fill(ctx context.Context, stream blockcache.TTRPCBlockCache_Fi
 			// Report the error to the shim so it can surface an I/O error
 			// to the container's blocked read rather than retrying forever.
 			if serr := stream.Send(&blockcache.FillMessage{
-				Error: &blockcache.FillError{Message: fillErr.Error()},
+				Msg: &blockcache.FillMessage_Error{Error: &blockcache.FillError{Message: fillErr.Error()}},
 			}); serr != nil {
 				return serr
 			}
@@ -199,7 +223,7 @@ func (s *service) Fill(ctx context.Context, stream blockcache.TTRPCBlockCache_Fi
 		// Compute which ranges are now resident and send them.
 		filled := s.rangesCoveredBy(handle, req.GetOffset(), req.GetLength())
 		if err := stream.Send(&blockcache.FillMessage{
-			Filled: &blockcache.Filled{Ranges: filled},
+			Msg: &blockcache.FillMessage_Filled{Filled: &blockcache.Filled{Ranges: filled}},
 		}); err != nil {
 			return err
 		}
@@ -225,11 +249,36 @@ func (s *service) residentRanges(_ context.Context, h cache.Handle) []*blockcach
 }
 
 // rangesCoveredBy returns the ByteRanges that are resident in the cache
-// as a result of an EnsureRange call covering [off, off+length).
-// In v1, we conservatively report just the requested range rounded outward
-// to the containing chunk boundaries.  The shim ORs these into its bitmap.
+// as a result of an EnsureRange call covering [off, off+length). It
+// rounds outward to the full extent of every chunk EnsureRange touched
+// (not just the literal requested sub-range): EnsureRange always fills
+// whole chunks, so any byte within a touched chunk is now resident,
+// whether or not the original request happened to ask for that specific
+// byte. Reporting only the literal request here — rather than the actual
+// (larger) resident extent — means bytes that are genuinely present on
+// disk never get marked present in a caller's own tracking bitmap unless
+// that caller separately, individually requests them; for the shim's
+// fanotify supervisor specifically, this can leave its page bitmap
+// permanently short of "all present" even once every byte has been
+// filled, since not every byte is necessarily read (and thus
+// individually requested) even after the file is fully resident.
 func (s *service) rangesCoveredBy(h cache.Handle, off, length int64) []*blockcache.ByteRange {
-	// The simplest correct answer: report a range that covers [off, off+length)
-	// and is guaranteed to be resident (EnsureRange just filled it).
-	return []*blockcache.ByteRange{{Offset: off, Length: length}}
+	chunks := h.ChunksInRange(off, length)
+	if len(chunks) == 0 {
+		// Defensive fallback: EnsureRange(off, length) succeeded, so
+		// [off, off+length) is resident even if, for some reason, no
+		// chunk metadata was found for it (e.g. length == 0).
+		return []*blockcache.ByteRange{{Offset: off, Length: length}}
+	}
+	start := chunks[0].Offset
+	end := chunks[0].Offset + chunks[0].Length
+	for _, c := range chunks[1:] {
+		if c.Offset < start {
+			start = c.Offset
+		}
+		if e := c.Offset + c.Length; e > end {
+			end = e
+		}
+	}
+	return []*blockcache.ByteRange{{Offset: start, Length: end - start}}
 }

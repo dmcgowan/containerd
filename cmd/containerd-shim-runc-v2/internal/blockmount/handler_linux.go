@@ -442,7 +442,7 @@ func (h *Handler) openFillStream(ctx context.Context, blockID string) (blockcach
 		return nil, fmt.Errorf("open Fill stream: %w", err)
 	}
 	if err := stream.Send(&blockcachev1.FillMessage{
-		Hello: &blockcachev1.Hello{Blockid: blockID},
+		Msg: &blockcachev1.FillMessage_Hello{Hello: &blockcachev1.Hello{Blockid: blockID}},
 	}); err != nil {
 		_ = stream.CloseSend()
 		return nil, fmt.Errorf("send Hello: %w", err)
@@ -472,7 +472,7 @@ func fullFill(ctx context.Context, backingFile, blockID string, stream blockcach
 
 	// Send a Fill for the whole extent.
 	if err := stream.Send(&blockcachev1.FillMessage{
-		Fill: &blockcachev1.FillRequest{Offset: 0, Length: totalSize},
+		Msg: &blockcachev1.FillMessage_Fill{Fill: &blockcachev1.FillRequest{Offset: 0, Length: totalSize}},
 	}); err != nil {
 		return fmt.Errorf("send Fill request: %w", err)
 	}
@@ -488,10 +488,10 @@ func fullFill(ctx context.Context, backingFile, blockID string, stream blockcach
 		if err != nil {
 			return fmt.Errorf("recv Filled: %w", err)
 		}
-		if errMsg := msg.Error; errMsg != nil {
+		if errMsg := msg.GetError(); errMsg != nil {
 			return fmt.Errorf("daemon fill error for %s: %s", blockID, errMsg.GetMessage())
 		}
-		if filled := msg.Filled; filled != nil {
+		if filled := msg.GetFilled(); filled != nil {
 			for _, r := range filled.GetRanges() {
 				pb.markRange(r.GetOffset(), r.GetLength())
 			}
@@ -522,7 +522,7 @@ func fillRange(ctx context.Context, off, length int64, blockID string, stream bl
 	pb := newPageBitmap(int(endPage-startPage), pageSize)
 
 	if err := stream.Send(&blockcachev1.FillMessage{
-		Fill: &blockcachev1.FillRequest{Offset: off, Length: length},
+		Msg: &blockcachev1.FillMessage_Fill{Fill: &blockcachev1.FillRequest{Offset: off, Length: length}},
 	}); err != nil {
 		return fmt.Errorf("send Fill[%d,%d): %w", off, off+length, err)
 	}
@@ -536,10 +536,10 @@ func fillRange(ctx context.Context, off, length int64, blockID string, stream bl
 		if err != nil {
 			return fmt.Errorf("recv Filled for [%d,%d): %w", off, off+length, err)
 		}
-		if errMsg := msg.Error; errMsg != nil {
+		if errMsg := msg.GetError(); errMsg != nil {
 			return fmt.Errorf("daemon fill error for %s [%d,%d): %s", blockID, off, off+length, errMsg.GetMessage())
 		}
-		filled := msg.Filled
+		filled := msg.GetFilled()
 		if filled == nil {
 			continue
 		}

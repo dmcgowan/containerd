@@ -151,7 +151,7 @@ func (s *supervisor) recvLoop() {
 			return
 		}
 
-		if filled := msg.Filled; filled != nil {
+		if filled := msg.GetFilled(); filled != nil {
 			for _, r := range filled.GetRanges() {
 				s.pb.markRange(r.GetOffset(), r.GetLength())
 			}
@@ -162,7 +162,7 @@ func (s *supervisor) recvLoop() {
 				return
 			}
 		}
-		if errMsg := msg.Error; errMsg != nil {
+		if errMsg := msg.GetError(); errMsg != nil {
 			log.G(s.ctx).WithField("blockid", s.blockID).
 				Errorf("block supervisor: daemon fill error: %s", errMsg.GetMessage())
 			s.deniedErrors.Add(1)
@@ -294,7 +294,7 @@ func (s *supervisor) handleEvent(eventFd int32, offset, count uint64) {
 
 	// Send a Fill request to the daemon.
 	err := s.stream.Send(&blockcachev1.FillMessage{
-		Fill: &blockcachev1.FillRequest{Offset: off, Length: cnt},
+		Msg: &blockcachev1.FillMessage_Fill{Fill: &blockcachev1.FillRequest{Offset: off, Length: cnt}},
 	})
 	s.fillsSent.Add(1)
 	if err != nil {
