@@ -1032,9 +1032,9 @@ func (h *handle) persistFilledChunk(ctx context.Context, idx int) error {
 	if _, err := bs.dataFile.WriteAt(data, c.Offset); err != nil {
 		return fmt.Errorf("write chunk %d to sparse file: %w", idx, err)
 	}
-	if err := bs.dataFile.Sync(); err != nil {
-		return fmt.Errorf("sync sparse file after chunk %d: %w", idx, err)
-	}
+	// Not synced per chunk: readers sharing the page cache see the write
+	// without it, and a per-chunk fsync dominates fill cost. The data
+	// and the bitmap are synced once the blob is complete (completeFill).
 	bs.mu.Lock()
 	bs.bitmap.set(idx)
 	wordOff, wordVal, wordOk := bs.bitmap.snapshotWord(idx)
