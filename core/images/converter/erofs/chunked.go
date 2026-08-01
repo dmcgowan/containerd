@@ -22,9 +22,8 @@ import (
 	"io"
 	"os"
 
-	goerofs "github.com/erofs/go-erofs"
-	contentindex "github.com/containerd/containerd/v2/core/content/index"
 	"github.com/containerd/containerd/v2/core/content"
+	contentindex "github.com/containerd/containerd/v2/core/content/index"
 	"github.com/containerd/containerd/v2/core/content/index/chunked"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/images/converter"
@@ -33,6 +32,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/archive/compression"
 	"github.com/containerd/continuity/tarconv"
 	"github.com/containerd/errdefs"
+	goerofs "github.com/erofs/go-erofs"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 

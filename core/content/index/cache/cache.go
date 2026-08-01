@@ -110,13 +110,13 @@ type Handle interface {
 // OnBlobEnd are the byte range inside the on-blob (registry-side)
 // payload; Digest is the chunk content digest from the chunk index.
 type ChunkInfo struct {
-	Index        int
-	Digest       digest.Digest
-	Offset       int64
-	Length       int64
-	OnBlobStart  int64
-	OnBlobEnd    int64
-	Present      bool
+	Index       int
+	Digest      digest.Digest
+	Offset      int64
+	Length      int64
+	OnBlobStart int64
+	OnBlobEnd   int64
+	Present     bool
 }
 
 // ByteRange is a half-open [Start, End) uncompressed-byte interval.

@@ -113,7 +113,7 @@ func MetadataRange(r io.ReaderAt) (off, length int64, err error) {
 		return 0, 0, fmt.Errorf("erofsmeta: bad magic 0x%x (want 0x%x)", magic, MagicNumber)
 	}
 
-	blkSizeBits := uint(buf[12])
+	blkSizeBits := uint(buf[12]) //nolint:gosec // G602: buf has length SuperBlockSize (64), index 12 is always in bounds
 	if blkSizeBits < MinBlockBits || blkSizeBits > MaxBlockBits {
 		return 0, 0, fmt.Errorf("erofsmeta: unsupported blkszbits %d", blkSizeBits)
 	}
@@ -133,10 +133,7 @@ func MetadataRange(r io.ReaderAt) (off, length int64, err error) {
 	// the whole image before mount, defeating lazy loading.  We
 	// clamp to int64 to keep arithmetic safe; the >>3 below
 	// further guarantees inos*PerInodeBudget cannot overflow.
-	inos := int64(binary.LittleEndian.Uint64(buf[16:24]))
-	if inos < 0 {
-		inos = 0
-	}
+	inos := max(int64(binary.LittleEndian.Uint64(buf[16:24])), 0)
 
 	// fromAddr: classical "metadata extends to end of image" bound.
 	// Correct (and tight) for data-first layouts where the inode

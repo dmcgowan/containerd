@@ -139,11 +139,11 @@ func Build(ra io.ReaderAt, totalSize int64, w io.Writer, mediaType string, targe
 	}
 
 	var (
-		chunks           []chunkMeta
-		blobOffset       int64    // running total of bytes written to w
-		nextBoundaryIdx  int
-		ratio            = 3.0   // initial estimate: 3:1 compression ratio
-		pos              = int64(0)
+		chunks          []chunkMeta
+		blobOffset      int64 // running total of bytes written to w
+		nextBoundaryIdx int
+		ratio           = 3.0 // initial estimate: 3:1 compression ratio
+		pos             = int64(0)
 
 		// Reusable read buffer; grown on demand but never shrunk.
 		chunkBuf []byte
@@ -216,10 +216,7 @@ func Build(ra io.ReaderAt, totalSize int64, w io.Writer, mediaType string, targe
 		}
 
 		// Estimate input bytes needed to produce ~targetFrame compressed bytes.
-		inputGuess := int64(float64(targetFrame) * ratio)
-		if inputGuess > remaining {
-			inputGuess = remaining
-		}
+		inputGuess := min(int64(float64(targetFrame)*ratio), remaining)
 		if err := compressChunk(pos, inputGuess); err != nil {
 			return nil, err
 		}
@@ -266,10 +263,10 @@ func Build(ra io.ReaderAt, totalSize int64, w io.Writer, mediaType string, targe
 	}
 
 	return &Result{
-		Written: blobOffset,
-		DiffID:  diffIDHasher.Digest(),
+		Written:     blobOffset,
+		DiffID:      diffIDHasher.Digest(),
 		Annotations: annotations,
-		Chunks:  chunkRefs,
+		Chunks:      chunkRefs,
 		Descriptor: ocispec.Descriptor{
 			MediaType:   mediaType,
 			Size:        blobOffset,

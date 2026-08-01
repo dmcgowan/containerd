@@ -109,7 +109,7 @@ func MergeManifestFunc(opts ...ConvertOpt) converter.UpdateManifestFunc {
 				return nil, fmt.Errorf("merge: open layer %d: %w", i, err)
 			}
 
-			var tarReader io.Reader = content.NewReader(ra)
+			var tarReader = content.NewReader(ra)
 			if !uncompress.IsUncompressedType(layer.MediaType) {
 				dec, err := compression.DecompressStream(tarReader)
 				if err != nil {
@@ -235,9 +235,9 @@ func MergeManifestFunc(opts ...ConvertOpt) converter.UpdateManifestFunc {
 			}
 			if _, err := io.Copy(zw, io.NewSectionReader(erofsRA, 0, erofsSize)); err != nil {
 				zw.Close()
-			return nil, fmt.Errorf("merge: compress: %w", err)
-		}
-		if err := zw.Close(); err != nil {
+				return nil, fmt.Errorf("merge: compress: %w", err)
+			}
+			if err := zw.Close(); err != nil {
 				return nil, fmt.Errorf("merge: close zstd: %w", err)
 			}
 			if err := cw.Commit(ctx, 0, cw.Digest(), content.WithLabels(labelz)); err != nil && !errdefs.IsAlreadyExists(err) {

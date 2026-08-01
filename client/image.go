@@ -492,8 +492,6 @@ func (i *image) ContentStore() content.Store {
 	return i.client.ContentStore()
 }
 
-
-
 func (i *image) Platform() platforms.MatchComparer {
 	return i.platform
 }

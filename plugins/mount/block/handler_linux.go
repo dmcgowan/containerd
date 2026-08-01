@@ -49,10 +49,10 @@ import (
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sys/unix"
 
-	"github.com/containerd/containerd/v2/core/content/index/cache"
 	contentindex "github.com/containerd/containerd/v2/core/content/index"
+	"github.com/containerd/containerd/v2/core/content/index/cache"
 	"github.com/containerd/containerd/v2/core/content/index/provider"
-	coremount 	"github.com/containerd/containerd/v2/core/mount"
+	coremount "github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/internal/dmverity"
 	"github.com/containerd/containerd/v2/internal/erofsmeta"
 	"github.com/containerd/errdefs"
@@ -65,7 +65,7 @@ type Handler struct {
 	cache cache.Cache
 
 	mu          sync.Mutex
-	handles     map[string]*activeBlock     // keyed by mountpoint
+	handles     map[string]*activeBlock      // keyed by mountpoint
 	supervisors map[string]*sharedSupervisor // keyed by blockID
 	// prefilled tracks blockIDs whose EROFS superblock + metadata region
 	// has already been EnsureRange'd in this process.  A single image
@@ -174,8 +174,8 @@ func (h *Handler) acquireSupervisor(ctx context.Context, mp, backingFile, blockI
 	if ss, ok := h.supervisors[blockID]; ok {
 		ss.refCount++
 		log.G(ctx).WithFields(log.Fields{
-			"blob":      blockID,
-			"refcount":  ss.refCount,
+			"blob":     blockID,
+			"refcount": ss.refCount,
 		}).Info("[lazy-viz-debug] supervisor reuse")
 		return ss.sup, nil
 	}
@@ -243,6 +243,7 @@ func (h *Handler) releaseSupervisor(blockID string) {
 //     (tail-packed), in which case the read is served entirely from the
 //     metabuf path and no event fires,
 //   - we may not find a regular file in the first few dirents we list.
+//
 // A WARN log flags a real HSM failure in the field; absence of WARN does
 // not by itself prove failure (only the converse — the presence of an
 // event proves HSM works).

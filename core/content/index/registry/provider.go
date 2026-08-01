@@ -113,10 +113,7 @@ type Provider struct {
 // name is a human-readable identifier (e.g. "registry:ghcr.io/foo/bar").
 func New(fetcher remotes.Fetcher, name string, cfg Config) *Provider {
 	cfg.setDefaults()
-	sharedSlots := int64(cfg.MaxConcurrentFetches - cfg.ForegroundReserve)
-	if sharedSlots < 1 {
-		sharedSlots = 1
-	}
+	sharedSlots := max(int64(cfg.MaxConcurrentFetches-cfg.ForegroundReserve), 1)
 	return &Provider{
 		fetcher:   fetcher,
 		name:      name,
@@ -209,7 +206,7 @@ func (p *Provider) Fetch(
 	}
 
 	var lastErr error
-	for attempt := 0; attempt < maxFetchAttempts; attempt++ {
+	for attempt := range maxFetchAttempts {
 		if attempt > 0 {
 			// Exponential back-off: 500ms, 1s, 2s, 4s.
 			delay := time.Duration(500<<uint(attempt-1)) * time.Millisecond

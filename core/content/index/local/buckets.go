@@ -97,7 +97,6 @@ var (
 	bucketKeyObjectBlobs  = []byte("blobs")
 	bucketKeyObjectChunks = []byte("chunks")
 	bucketKeyObjectExtras = []byte("extras")
-	bucketKeyObjectLabels = []byte("labels")
 
 	// Provider-metadata config buckets/keys (nested under
 	// "v1/indexed-content/", i.e. namespace-independent like version).
@@ -111,8 +110,6 @@ var (
 	bucketKeyProviderCred    = []byte("cred")
 
 	// Field keys inside the per-blob bucket
-	bucketKeyCreatedAt        = []byte("createdat")
-	bucketKeyUpdatedAt        = []byte("updatedat")
 	bucketKeySize             = []byte("size")
 	bucketKeyMediaType        = []byte("mediatype")
 	bucketKeyProvider         = []byte("provider")
@@ -134,13 +131,6 @@ var (
 // Path: v1/<ns>/indexed-content/blobs
 func getBlobsBucket(tx *bolt.Tx, ns string) *bolt.Bucket {
 	return getBucket(tx,
-		bucketKeyVersion, []byte(ns),
-		bucketKeyIndexedContent, bucketKeyObjectBlobs)
-}
-
-// createBlobsBucket creates (or opens) the blobs bucket for ns.
-func createBlobsBucket(tx *bolt.Tx, ns string) (*bolt.Bucket, error) {
-	return createBucketIfNotExists(tx,
 		bucketKeyVersion, []byte(ns),
 		bucketKeyIndexedContent, bucketKeyObjectBlobs)
 }
@@ -179,16 +169,6 @@ func getExtrasBucket(blobBkt *bolt.Bucket) *bolt.Bucket {
 // createExtrasBucket creates (or opens) the extras sub-bucket of blobBkt.
 func createExtrasBucket(blobBkt *bolt.Bucket) (*bolt.Bucket, error) {
 	return blobBkt.CreateBucketIfNotExists(bucketKeyObjectExtras)
-}
-
-// getLabelsBucket returns the labels sub-bucket of blobBkt, or nil.
-func getLabelsBucket(blobBkt *bolt.Bucket) *bolt.Bucket {
-	return blobBkt.Bucket(bucketKeyObjectLabels)
-}
-
-// createLabelsBucket creates (or opens) the labels sub-bucket of blobBkt.
-func createLabelsBucket(blobBkt *bolt.Bucket) (*bolt.Bucket, error) {
-	return blobBkt.CreateBucketIfNotExists(bucketKeyObjectLabels)
 }
 
 // ── Key encoding ─────────────────────────────────────────────────────────────

@@ -482,10 +482,8 @@ func fuseOverlayfsIfNeeded(ctx context.Context, mounts []mount.Mount) []mount.Mo
 		// snapshotter.  The shim's internal mount manager resolves the
 		// format/* templates; by rewriting the type here we cause it to call
 		// fuse-overlayfs instead of the kernel overlay after resolution.
-		switch {
-		case m.Type == "overlay",
-			m.Type == "format/mkdir/overlay",
-			m.Type == "format/overlay":
+		switch m.Type {
+		case "overlay", "format/mkdir/overlay", "format/overlay":
 			log.G(ctx).WithField("source", m.Source).
 				Debug("task_manager: substituting fuse-overlayfs for overlay (non-root)")
 			out[i].Type = strings.Replace(m.Type, "overlay", "fuse3.fuse-overlayfs", 1)

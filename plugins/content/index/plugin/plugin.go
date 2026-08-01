@@ -54,19 +54,19 @@ func init() {
 			plugins.ContentPlugin,
 		},
 		InitFn: func(ic *plugin.InitContext) (any, error) {
-		md, err := ic.GetSingle(plugins.MetadataPlugin)
-		if err != nil {
-			return nil, err
-		}
-		// Use the metadata-wrapped content store (not the raw content plugin)
-		// so that blobs written by the indexed store (chunk-index payloads,
-		// individual chunks) are visible to namespace-aware consumers such as
-		// the block-cache handler and the diff service.
-		db, ok := md.(*metadata.DB)
-		if !ok {
-			return nil, fmt.Errorf("content-index: metadata plugin does not expose *metadata.DB: got %T", md)
-		}
-		contentStore := db.ContentStore()
+			md, err := ic.GetSingle(plugins.MetadataPlugin)
+			if err != nil {
+				return nil, err
+			}
+			// Use the metadata-wrapped content store (not the raw content plugin)
+			// so that blobs written by the indexed store (chunk-index payloads,
+			// individual chunks) are visible to namespace-aware consumers such as
+			// the block-cache handler and the diff service.
+			db, ok := md.(*metadata.DB)
+			if !ok {
+				return nil, fmt.Errorf("content-index: metadata plugin does not expose *metadata.DB: got %T", md)
+			}
+			contentStore := db.ContentStore()
 
 			providers, err := ic.GetByType(plugins.ContentIndexProviderPlugin)
 			if err != nil && !errors.Is(err, plugin.ErrPluginNotFound) {
@@ -81,13 +81,13 @@ func init() {
 				byteProviders = append(byteProviders, bp)
 			}
 
-		root := ic.Properties[plugins.PropertyRootDir]
-		if root == "" {
-			return nil, fmt.Errorf("content-index: root directory not configured")
-		}
-		storeRoot := filepath.Join(root, "content-index")
+			root := ic.Properties[plugins.PropertyRootDir]
+			if root == "" {
+				return nil, fmt.Errorf("content-index: root directory not configured")
+			}
+			storeRoot := filepath.Join(root, "content-index")
 
-		store, err := local.NewStore(local.Config{
+			store, err := local.NewStore(local.Config{
 				Root:      storeRoot,
 				DB:        db,
 				Content:   contentStore,

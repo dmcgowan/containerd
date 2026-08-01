@@ -35,19 +35,6 @@ import (
 	bolt "go.etcd.io/bbolt"
 )
 
-// ── Lazy write option ──────────────────────────────────────────────────────────
-
-// lazyWriterOpts carries the provider to use for a lazy ingest.
-type lazyWriterOpts struct {
-	provider contentindex.ByteProvider
-}
-
-// lazyWriterOptsKey is used to attach lazyWriterOpts to a content.WriterOpts
-// via the Ref field convention. Callers pass the provider by setting a custom
-// WriterOpt that stores it in the context or — more simply — via a parallel
-// mechanism. We use a lightweight sidecar: callers call WriteLazy directly.
-type lazyWriterOptsKey struct{}
-
 // WriteLazy is an alternative entry point to Store.Writer for lazy ingest.
 // It fetches only the chunk-index section from provider p, records all
 // per-chunk metadata in the store, and returns without fetching chunk bytes.
@@ -61,7 +48,6 @@ func (s *Store) WriteLazy(ctx context.Context, ref string, desc ocispec.Descript
 	if err != nil {
 		return err
 	}
-
 
 	loc, err := parseIndexLocation(desc)
 	if err != nil {
@@ -146,7 +132,7 @@ func (s *Store) WriteLazy(ctx context.Context, ref string, desc ocispec.Descript
 	// The chunk-index payload remains separately addressable in the
 	// content store under indexDigest for the WriteLazy/FillChunk
 	// fast paths; this extra is just an additional reassembly aid.
-	trailerStart := int64(loc.Offset)
+	trailerStart := loc.Offset
 	if !isZstdMediaType(desc.MediaType) {
 		trailerStart = loc.HeaderOffset
 	}
@@ -433,7 +419,7 @@ func (s *Store) MissingChunks(ctx context.Context, dgst digest.Digest) ([]conten
 // fillGate coalesces concurrent FillChunk calls for the same (blob, chunkIdx).
 type fillGate struct {
 	ch  chan struct{} // closed when fill completes
-	err error        // result of the fill
+	err error         // result of the fill
 }
 
 // fillChunkKey identifies a single in-flight fill operation.
@@ -714,6 +700,7 @@ func (s *Store) FillBatch(
 
 	// Validate the input list shape before anything else.
 	for i := 1; i < len(chunkIdxs); i++ {
+		//nolint:gosec // G602: i ranges over [1, len(chunkIdxs)), so i and i-1 are always in bounds
 		if chunkIdxs[i] <= chunkIdxs[i-1] {
 			return fmt.Errorf("content/index: FillBatch: chunkIdxs not strictly ascending at %d (got %d after %d): %w",
 				i, chunkIdxs[i], chunkIdxs[i-1], errdefs.ErrInvalidArgument)
@@ -1033,7 +1020,7 @@ func (s *Store) fetchAndIngestRun(
 			"bytes": len(chunkSlices[0]), // approximate; logged for visualizer
 		}).Info("[lazy-viz] chunk_fetch_done")
 	}
-	last_idx := run[len(run)-1].idx
+	lastIdx := run[len(run)-1].idx
 	ns, _ := namespaces.Namespace(ctx) // namespace already validated upstream
 	var chunkDigsts []digest.Digest
 	var providerName string
@@ -1049,7 +1036,7 @@ func (s *Store) fetchAndIngestRun(
 	}); err != nil || providerName == "" {
 		return nil
 	}
-	s.purgeProviderIfFull(ctx, ns, dgst, providerName, chunkDigsts, last_idx)
+	s.purgeProviderIfFull(ctx, ns, dgst, providerName, chunkDigsts, lastIdx)
 	return nil
 }
 

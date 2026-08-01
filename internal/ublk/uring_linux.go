@@ -364,7 +364,7 @@ func (r *ring) publishSQEs() uint32 {
 		return 0
 	}
 	mask := atomic.LoadUint32(r.sqMask)
-	for i := uint32(0); i < count; i++ {
+	for i := range count {
 		idx := (head + i) & mask
 		*(*uint32)(unsafe.Add(r.sqArray, uintptr(idx)*4)) = idx
 	}
@@ -429,7 +429,8 @@ func (r *ring) waitCQE() (*cqe, error) {
 			}
 			return nil, fmt.Errorf("epoll_wait: %w", err)
 		}
-		for i := 0; i < n; i++ {
+		for i := range n {
+			//nolint:gosec // G602: n is EpollWait's return count, always <= len(events) ([2]unix.EpollEvent)
 			if events[i].Fd == int32(r.cancelFD) {
 				return nil, errRingCancelled
 			}

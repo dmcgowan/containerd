@@ -49,9 +49,9 @@ import (
 //	 8:16  UncompressedOffset uint64
 //	16:+H  Checksum           [H]byte  (only when HashAlgo != 0)
 const (
-	chunkIndexMagic        uint32 = 0x67ECE4CD
-	chunkIndexHeaderSize          = 32
-	chunkIndexVersion             = 1
+	chunkIndexMagic      = 0x67ECE4CD
+	chunkIndexHeaderSize = 32
+	chunkIndexVersion    = 1
 
 	// CompressionType values (header byte 5).
 	chunkIndexCompressionNone uint8 = 0 // raw byte ranges
@@ -61,9 +61,6 @@ const (
 	chunkIndexHashAlgoSHA2 uint8 = 1
 
 	zstdSkippableFrameHeaderSize = 8
-	// zstdSkippableMagicBase is the lowest magic number for zstd skippable
-	// frames (0x184D2A50–0x184D2A5F per RFC 8878 §3.1.1.3).
-	zstdSkippableMagicBase uint32 = 0x184D2A50
 )
 
 // chunkIndexHeader is the parsed form of the 32-byte header.
@@ -262,7 +259,7 @@ func parseChunkIndex(r io.ReaderAt, loc *indexLocation, mediaType string) ([]con
 	hashed := hdr.HashAlgo != chunkIndexHashAlgoNone
 	chunks := make([]contentindex.ChunkRef, n)
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		entry := buf[i*entrySize : (i+1)*entrySize]
 		blockOff := int64(binary.LittleEndian.Uint64(entry[0:8]))
 		uncompOff := int64(binary.LittleEndian.Uint64(entry[8:16]))
@@ -369,7 +366,7 @@ func readChunkIndexHeader(r io.ReaderAt, headerOffset int64) (*chunkIndexHeader,
 	if magic != chunkIndexMagic {
 		return nil, fmt.Errorf("content/index: bad chunk index magic 0x%08x", magic)
 	}
-	version := raw[4]
+	version := raw[4] //nolint:gosec // G602: raw is a fixed [chunkIndexHeaderSize]byte array, index 4 is always in bounds
 	if version != chunkIndexVersion {
 		return nil, fmt.Errorf("content/index: unsupported chunk index version %d", version)
 	}

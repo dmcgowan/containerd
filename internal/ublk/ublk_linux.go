@@ -223,7 +223,7 @@ func New(backend Backend, size uint64, opts ...Option) (*Device, error) {
 	}
 
 	workers := make([]*worker, nrQueues)
-	for qid := uint16(0); qid < nrQueues; qid++ {
+	for qid := range nrQueues {
 		w := newWorker(dev, qid, queueDepth, bufSize)
 		if err := w.init(); err != nil {
 			return abort(fmt.Errorf("init queue %d: %w", qid, err))

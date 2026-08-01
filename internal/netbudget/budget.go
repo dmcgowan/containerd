@@ -62,9 +62,9 @@ import (
 //     ~16 MiB.  Conservatively assumes a slow-ish home link to avoid
 //     blowing the first fetch up.
 const (
-	DefaultTargetDuration    = 1500 * time.Millisecond
-	DefaultMinBytes          = int64(4 * 1024 * 1024)
-	DefaultMaxBytes          = int64(128 * 1024 * 1024)
+	DefaultTargetDuration     = 1500 * time.Millisecond
+	DefaultMinBytes           = int64(4 * 1024 * 1024)
+	DefaultMaxBytes           = int64(128 * 1024 * 1024)
 	DefaultInitialBytesPerSec = float64(10 * 1024 * 1024)
 
 	// alpha is the EWMA smoothing factor.  Higher = more responsive,
@@ -106,10 +106,7 @@ func NewTracker(targetDuration time.Duration, minBytes, maxBytes int64, initialB
 		t.minBytes = DefaultMinBytes
 	}
 	if t.maxBytes <= 0 || t.maxBytes < t.minBytes {
-		t.maxBytes = DefaultMaxBytes
-		if t.maxBytes < t.minBytes {
-			t.maxBytes = t.minBytes
-		}
+		t.maxBytes = max(DefaultMaxBytes, t.minBytes)
 	}
 	if t.bytesPerSec <= 0 {
 		t.bytesPerSec = DefaultInitialBytesPerSec
@@ -133,13 +130,7 @@ func NewDefaultTracker() *Tracker {
 func (t *Tracker) Budget() int64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	b := int64(t.bytesPerSec * t.targetDuration.Seconds())
-	if b < t.minBytes {
-		b = t.minBytes
-	}
-	if b > t.maxBytes {
-		b = t.maxBytes
-	}
+	b := min(max(int64(t.bytesPerSec*t.targetDuration.Seconds()), t.minBytes), t.maxBytes)
 	return b
 }
 
@@ -177,12 +168,6 @@ func (t *Tracker) BytesPerSec() float64 {
 func (t *Tracker) Snapshot() (budget int64, bytesPerSec float64, targetDuration time.Duration) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	b := int64(t.bytesPerSec * t.targetDuration.Seconds())
-	if b < t.minBytes {
-		b = t.minBytes
-	}
-	if b > t.maxBytes {
-		b = t.maxBytes
-	}
+	b := min(max(int64(t.bytesPerSec*t.targetDuration.Seconds()), t.minBytes), t.maxBytes)
 	return b, t.bytesPerSec, t.targetDuration
 }

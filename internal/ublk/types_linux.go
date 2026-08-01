@@ -117,12 +117,6 @@ type devInfo struct {
 
 const sizeofDevInfo = unsafe.Sizeof(devInfo{})
 
-// devInfo.State values.
-const (
-	devStateDead = 0
-	devStateLive = 1
-)
-
 // Feature flags negotiated at ADD_DEV time (devInfo.Flags), matching the
 // kernel's UBLK_F_* bits. Only the subset this package relies on is named;
 // unused/unsupported feature bits are intentionally left unnamed.

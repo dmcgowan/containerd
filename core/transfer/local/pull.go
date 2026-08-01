@@ -233,49 +233,49 @@ func (ts *localTransferService) pull(ctx context.Context, ir transfer.ImageFetch
 	// loading requires.  Snapshot creation for lazy layers happens at
 	// container run time via image.Unpack() / the diff service.
 	if !wantOnDemand {
-	if iu, ok := is.(transfer.ImageUnpacker); ok {
-		unpacks := iu.UnpackPlatforms()
-		if len(unpacks) > 0 {
-			uopts := []unpack.UnpackerOpt{}
-			enableRemoteSnapshotAnnotations := false
-			// Only unpack if requested unpackconfig matches default/supported unpackconfigs
-			for _, u := range unpacks {
-				matched, mu := getSupportedPlatform(ctx, u, ts.config.UnpackPlatforms)
-				if matched {
-					if v, ok := mu.SnapshotterExports["enable_remote_snapshot_annotations"]; ok && v == "true" {
-						enableRemoteSnapshotAnnotations = true
+		if iu, ok := is.(transfer.ImageUnpacker); ok {
+			unpacks := iu.UnpackPlatforms()
+			if len(unpacks) > 0 {
+				uopts := []unpack.UnpackerOpt{}
+				enableRemoteSnapshotAnnotations := false
+				// Only unpack if requested unpackconfig matches default/supported unpackconfigs
+				for _, u := range unpacks {
+					matched, mu := getSupportedPlatform(ctx, u, ts.config.UnpackPlatforms)
+					if matched {
+						if v, ok := mu.SnapshotterExports["enable_remote_snapshot_annotations"]; ok && v == "true" {
+							enableRemoteSnapshotAnnotations = true
+						}
+						if progressTracker != nil {
+							mu.ApplyOpts = append(mu.ApplyOpts, diff.WithProgress(progressTracker.ExtractProgress))
+						}
+						uopts = append(uopts, unpack.WithUnpackPlatform(mu))
+					} else {
+						log.G(ctx).WithFields(log.Fields{
+							"platform":    platforms.FormatAll(u.Platform),
+							"snapshotter": u.Snapshotter,
+						}).Warn("Unpack configuration not supported, skipping")
 					}
-					if progressTracker != nil {
-						mu.ApplyOpts = append(mu.ApplyOpts, diff.WithProgress(progressTracker.ExtractProgress))
-					}
-					uopts = append(uopts, unpack.WithUnpackPlatform(mu))
-				} else {
-					log.G(ctx).WithFields(log.Fields{
-						"platform":    platforms.FormatAll(u.Platform),
-						"snapshotter": u.Snapshotter,
-					}).Warn("Unpack configuration not supported, skipping")
 				}
-			}
 
-			if ts.config.DuplicationSuppressor != nil {
-				uopts = append(uopts, unpack.WithDuplicationSuppressor(ts.config.DuplicationSuppressor))
-			}
+				if ts.config.DuplicationSuppressor != nil {
+					uopts = append(uopts, unpack.WithDuplicationSuppressor(ts.config.DuplicationSuppressor))
+				}
 
-			if ts.limiterP != nil {
-				uopts = append(uopts, unpack.WithUnpackLimiter(ts.limiterP))
-			}
+				if ts.limiterP != nil {
+					uopts = append(uopts, unpack.WithUnpackLimiter(ts.limiterP))
+				}
 
-			if enableRemoteSnapshotAnnotations {
-				handler = snpkg.AppendInfoHandlerWrapper(name)(handler)
-			}
+				if enableRemoteSnapshotAnnotations {
+					handler = snpkg.AppendInfoHandlerWrapper(name)(handler)
+				}
 
-			unpacker, err = unpack.NewUnpacker(ctx, ts.content, uopts...)
-			if err != nil {
-				return fmt.Errorf("unable to initialize unpacker: %w", err)
+				unpacker, err = unpack.NewUnpacker(ctx, ts.content, uopts...)
+				if err != nil {
+					return fmt.Errorf("unable to initialize unpacker: %w", err)
+				}
+				handler = unpacker.Unpack(handler)
 			}
-			handler = unpacker.Unpack(handler)
 		}
-	}
 	} // end !wantOnDemand
 
 	if err := images.Dispatch(ctx, handler, nil, desc); err != nil {

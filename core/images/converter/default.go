@@ -143,8 +143,8 @@ func appendConvertedToIndex(ctx context.Context, cs content.Store, desc ocispec.
 	copy(origManifests, index.Manifests)
 
 	type result struct {
-		idx      int
-		newDesc  *ocispec.Descriptor
+		idx     int
+		newDesc *ocispec.Descriptor
 	}
 	results := make([]result, len(origManifests))
 
@@ -367,12 +367,12 @@ func (c *defaultConverter) convertLayer(ctx context.Context, cs content.Store, d
 
 // convertManifest converts image manifests.
 //
-// - converts `.mediaType` if the target format is OCI
-// - records diff ID changes in c.diffIDMap
-// - when multiLayerConvertFunc is set, one source layer may expand to N output
-//   layers (e.g. [data-providing-layer-desc, metadata-layer-desc] when using
-//   the data/metadata split producer strategy from erofs-image-spec §10.2)
-//   which are spliced in-order into the output manifest's Layers array.
+//   - converts `.mediaType` if the target format is OCI
+//   - records diff ID changes in c.diffIDMap
+//   - when multiLayerConvertFunc is set, one source layer may expand to N output
+//     layers (e.g. [data-providing-layer-desc, metadata-layer-desc] when using
+//     the data/metadata split producer strategy from erofs-image-spec §10.2)
+//     which are spliced in-order into the output manifest's Layers array.
 func (c *defaultConverter) convertManifest(ctx context.Context, cs content.Store, desc ocispec.Descriptor) (*ocispec.Descriptor, error) {
 	var (
 		manifest ocispec.Manifest
@@ -439,62 +439,62 @@ func (c *defaultConverter) convertManifest(ctx context.Context, cs content.Store
 	}
 
 	{
-	// Limit concurrent layer conversions.  Layer conversion (especially
-	// EROFS) can require several GiB of RAM per layer; running all layers
-	// simultaneously on a large image exhausts memory.  Use the configured
-	// parallelism if set, otherwise fall back to defaultLayerParallelism.
-	layerPar := c.parallelism
-	if layerPar <= 0 {
-		layerPar = defaultLayerParallelism
-	}
-	layerSem := make(chan struct{}, layerPar)
-
-	var mu sync.Mutex
-	eg, ctx2 := errgroup.WithContext(ctx)
-	for i, l := range manifest.Layers {
-		oldDiffID, err := images.GetDiffID(ctx, cs, l)
-		if err != nil {
-			return nil, err
+		// Limit concurrent layer conversions.  Layer conversion (especially
+		// EROFS) can require several GiB of RAM per layer; running all layers
+		// simultaneously on a large image exhausts memory.  Use the configured
+		// parallelism if set, otherwise fall back to defaultLayerParallelism.
+		layerPar := c.parallelism
+		if layerPar <= 0 {
+			layerPar = defaultLayerParallelism
 		}
-		eg.Go(func() error {
-			layerSem <- struct{}{}
-			defer func() { <-layerSem }()
-			newL, err := c.convert(ctx2, cs, l)
-			if err != nil {
-				return err
-			}
-			if newL != nil {
-				mu.Lock()
-				// update GC labels
-				ClearGCLabels(labels, l.Digest)
-				labelKey := fmt.Sprintf("containerd.io/gc.ref.content.l.%d", i)
-				labels[labelKey] = newL.Digest.String()
-				manifest.Layers[i] = *newL
-				modified = true
-				mu.Unlock()
+		layerSem := make(chan struct{}, layerPar)
 
-				// diffID changes if the tar entries were modified (e.g. EROFS
-				// conversion changes the byte layout entirely).
-				// Use UncompressedDigestFromDescriptor which reads the
-				// org.erofs.uncompressed-digest annotation on newL when present
-				// — this avoids live decompression of multi-GB EROFS blobs that
-				// GetDiffID would otherwise trigger.
-				newDiffID, err := images.UncompressedDigestFromDescriptor(ctx, cs, *newL)
+		var mu sync.Mutex
+		eg, ctx2 := errgroup.WithContext(ctx)
+		for i, l := range manifest.Layers {
+			oldDiffID, err := images.GetDiffID(ctx, cs, l)
+			if err != nil {
+				return nil, err
+			}
+			eg.Go(func() error {
+				layerSem <- struct{}{}
+				defer func() { <-layerSem }()
+				newL, err := c.convert(ctx2, cs, l)
 				if err != nil {
 					return err
 				}
-				if newDiffID != oldDiffID {
-					c.diffIDMapMu.Lock()
-					c.diffIDMap[oldDiffID] = newDiffID
-					c.diffIDMapMu.Unlock()
+				if newL != nil {
+					mu.Lock()
+					// update GC labels
+					ClearGCLabels(labels, l.Digest)
+					labelKey := fmt.Sprintf("containerd.io/gc.ref.content.l.%d", i)
+					labels[labelKey] = newL.Digest.String()
+					manifest.Layers[i] = *newL
+					modified = true
+					mu.Unlock()
+
+					// diffID changes if the tar entries were modified (e.g. EROFS
+					// conversion changes the byte layout entirely).
+					// Use UncompressedDigestFromDescriptor which reads the
+					// org.erofs.uncompressed-digest annotation on newL when present
+					// — this avoids live decompression of multi-GB EROFS blobs that
+					// GetDiffID would otherwise trigger.
+					newDiffID, err := images.UncompressedDigestFromDescriptor(ctx, cs, *newL)
+					if err != nil {
+						return err
+					}
+					if newDiffID != oldDiffID {
+						c.diffIDMapMu.Lock()
+						c.diffIDMap[oldDiffID] = newDiffID
+						c.diffIDMapMu.Unlock()
+					}
 				}
-			}
-			return nil
-		})
-	}
-	if err := eg.Wait(); err != nil {
-		return nil, err
-	}
+				return nil
+			})
+		}
+		if err := eg.Wait(); err != nil {
+			return nil, err
+		}
 	}
 
 configAndFinalize:

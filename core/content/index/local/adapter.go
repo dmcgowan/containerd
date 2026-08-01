@@ -18,8 +18,6 @@ package local
 
 import (
 	"context"
-	"fmt"
-	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	contentindex "github.com/containerd/containerd/v2/core/content/index"
@@ -40,8 +38,7 @@ import (
 // The adapter is read-only for indexed blobs (ReaderAt is overridden; Writer
 // and other mutating operations delegate to the underlying content store).
 type ContentAdapter struct {
-	idx content.ReaderAt // interface not directly, but via idxStore below
-	cs  content.Store
+	cs content.Store
 
 	idxStore contentindex.Store
 }
@@ -119,15 +116,3 @@ func (a *ContentAdapter) Abort(ctx context.Context, ref string) error {
 
 // Compile-time check: ContentAdapter implements content.Store.
 var _ content.Store = (*ContentAdapter)(nil)
-
-// noopReaderAt is a placeholder; not used directly in the struct but kept for
-// documentation of the design.
-type noopReaderAt struct{}
-
-func (noopReaderAt) ReadAt([]byte, int64) (int, error) {
-	return 0, fmt.Errorf("noopReaderAt: not implemented")
-}
-
-func (noopReaderAt) Size() int64        { return 0 }
-func (noopReaderAt) Close() error        { return nil }
-var _ = time.Second // suppress unused import

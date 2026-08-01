@@ -145,7 +145,7 @@ func (d *device) openCharDev() error {
 		interval = 10 * time.Millisecond
 	)
 	var lastErr error
-	for i := 0; i < attempts; i++ {
+	for range attempts {
 		fd, err := unix.Open(path, unix.O_RDWR|unix.O_CLOEXEC, 0)
 		if err == nil {
 			d.charFD = fd

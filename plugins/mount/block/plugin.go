@@ -36,8 +36,8 @@ import (
 	"github.com/containerd/plugin"
 	"github.com/containerd/plugin/registry"
 
-	"github.com/containerd/containerd/v2/core/content/index/cache"
 	contentindex "github.com/containerd/containerd/v2/core/content/index"
+	"github.com/containerd/containerd/v2/core/content/index/cache"
 	coremount "github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/plugins"
 )
@@ -45,7 +45,7 @@ import (
 func init() {
 	registry.Register(&plugin.Registration{
 		Type: plugins.MountHandlerPlugin,
-		ID:   "block",
+		ID:   blockHandlerID,
 		Requires: []plugin.Type{
 			plugins.ContentIndexPlugin,
 			plugins.CachePlugin,
@@ -76,7 +76,6 @@ func init() {
 }
 
 // blockHandlerID is the plugin ID used when registering the block mount handler.
-// Exported so other packages can reference the string without importing this package.
 const blockHandlerID = "block"
 
 // MountType is the mount type string the handler accepts.
@@ -158,9 +157,9 @@ func DmVerityOpts(v DmVerityOptions) []string {
 //     "target=<fs>"       — filesystem type to mount over the loop device (default: erofs).
 //     "ro"                — read-only mount flag.
 //     "dmverity-roothash=…", "dmverity-hashoffset=…", "dmverity-blocksize=…" — see
-//        DmVerityOpts.  When present the handler sets up a dm-verity
-//        target between the loop device and the EROFS mount and
-//        HARD-FAILS if the kernel can't honour the request.
+//     DmVerityOpts.  When present the handler sets up a dm-verity
+//     target between the loop device and the EROFS mount and
+//     HARD-FAILS if the kernel can't honour the request.
 func NewBlockMount(source string, extraOpts ...string) coremount.Mount {
 	opts := append([]string{"target=erofs", "ro"}, extraOpts...)
 	return coremount.Mount{
@@ -169,5 +168,3 @@ func NewBlockMount(source string, extraOpts ...string) coremount.Mount {
 		Options: opts,
 	}
 }
-
-

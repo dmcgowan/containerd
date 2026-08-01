@@ -45,13 +45,13 @@ type blobState struct {
 	cs       content.Store
 	dir      string
 
-	mu         sync.Mutex
-	refs       int
-	bitmap     *bitmap
-	dataFile   *os.File
-	inflight   map[int]chan error // per-chunkIdx fill gates
-	numChunks  int
-	chunkRefs  []contentindex.ChunkRef // all chunks in order
+	mu        sync.Mutex
+	refs      int
+	bitmap    *bitmap
+	dataFile  *os.File
+	inflight  map[int]chan error // per-chunkIdx fill gates
+	numChunks int
+	chunkRefs []contentindex.ChunkRef // all chunks in order
 
 	// lastForeground is the unix-nano time of the most recent
 	// PriorityForeground ensureChunk call, for diagnostics.
@@ -295,13 +295,7 @@ func (h *handle) AllPresent() bool {
 // simultaneous requests for large images (e.g. pytorch with 600 chunks).
 // Set to 2× the number of logical CPUs, clamped to [4, 16].
 var defaultEnsureConcurrency = func() int {
-	n := runtime.NumCPU() * 2
-	if n < 4 {
-		n = 4
-	}
-	if n > 16 {
-		n = 16
-	}
+	n := min(max(runtime.NumCPU()*2, 4), 16)
 	return n
 }()
 
@@ -329,10 +323,7 @@ func (h *handle) EnsureAll(ctx context.Context) error {
 		return nil
 	}
 
-	concurrency := defaultEnsureConcurrency
-	if concurrency > len(missing) {
-		concurrency = len(missing)
-	}
+	concurrency := min(defaultEnsureConcurrency, len(missing))
 
 	type result struct {
 		idx int
@@ -347,10 +338,8 @@ func (h *handle) EnsureAll(ctx context.Context) error {
 
 	results := make(chan result, len(missing))
 	var wg sync.WaitGroup
-	for w := 0; w < concurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range concurrency {
+		wg.Go(func() {
 			for idx := range work {
 				err := h.ensureChunk(ctx, idx, contentindex.PriorityForeground)
 				results <- result{idx, err}
@@ -358,7 +347,7 @@ func (h *handle) EnsureAll(ctx context.Context) error {
 					return // drain will stop once ctx cancels
 				}
 			}
-		}()
+		})
 	}
 	go func() { wg.Wait(); close(results) }()
 
@@ -447,10 +436,8 @@ func (h *handle) WarmAll(ctx context.Context) error {
 	errOnce := sync.Once{}
 	var firstErr error
 
-	for w := 0; w < warmBackgroundConcurrency; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+	for range warmBackgroundConcurrency {
+		wg.Go(func() {
 			for {
 				if err := ctx.Err(); err != nil {
 					return
@@ -470,7 +457,7 @@ func (h *handle) WarmAll(ctx context.Context) error {
 					return
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	return firstErr
@@ -596,9 +583,6 @@ func (h *handle) pickWarmBatch() ([]int, bool) {
 	// (one becomes a waiter on the other's per-chunk gate).
 	return batch, true
 }
-
-
-
 
 // Prefetch fires background fills for chunks whose uncompressed byte range
 // intersects [off, off+length).

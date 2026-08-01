@@ -21,8 +21,8 @@ import (
 	"fmt"
 
 	"github.com/containerd/containerd/v2/core/metadata/boltutil"
-	errbolt "go.etcd.io/bbolt/errors"
 	bolt "go.etcd.io/bbolt"
+	errbolt "go.etcd.io/bbolt/errors"
 )
 
 // Transactor is the database interface required by the indexed content store.

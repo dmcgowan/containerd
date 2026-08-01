@@ -369,7 +369,7 @@ type ChunkRef struct {
 // DmVerityInfo carries the dm-verity merkle tree parameters per
 // erofs-image-spec §7. This type is provided for callers that need to
 // parse dm-verity annotations from a descriptor; it is NOT stored in the
-// the metadata record. Use parseDmVerity (in local/erofs_index.go) to populate it
+// metadata record. Use parseDmVerity (in local/erofs_index.go) to populate it
 // from a descriptor's org.erofs.dmverity.* annotations.
 type DmVerityInfo struct {
 	// RootDigest is the merkle tree's root digest.

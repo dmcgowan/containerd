@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -154,13 +155,7 @@ command. As part of this process, we do the following:
 			if cmd.Bool("lazy") {
 				unpackOpt = image.WithOnDemandUnpack
 				for i := range p {
-					hasErofs := false
-					for _, f := range p[i].OSFeatures {
-						if f == "erofs" {
-							hasErofs = true
-							break
-						}
-					}
+					hasErofs := slices.Contains(p[i].OSFeatures, "erofs")
 					if !hasErofs {
 						p[i].OSFeatures = append(p[i].OSFeatures, "erofs")
 					}

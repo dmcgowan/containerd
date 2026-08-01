@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net/url"
 	"time"
 
 	"github.com/containerd/typeurl/v2"
@@ -52,14 +51,6 @@ type LazyIndexStore interface {
 // lazyIndexStore is the unexported alias used inside the package.
 type lazyIndexStore = LazyIndexStore
 
-// providerPersister is an optional interface a lazy index store may implement
-// to persist registry-provider reconstruction metadata (the registry ref and,
-// when supplied, an encrypted credential) so chunk filling can survive a
-// daemon restart.  The local indexed-content store satisfies it.
-type providerPersister interface {
-	PutProvider(ctx context.Context, name, ref string, cred []byte) error
-}
-
 // credentialProvider is an optional interface that an ImageFetcher may satisfy
 // to expose the registry credential for a specific host as a pre-serialised
 // (JSON) byte blob.  Used by lazyLayerHandler to persist reconstruction
@@ -68,17 +59,6 @@ type credentialProvider interface {
 	// RegistryCredentialJSON returns the JSON-serialised credential for host.
 	// Returns nil and no error when no credential is configured.
 	RegistryCredentialJSON(ctx context.Context, host string) ([]byte, error)
-}
-
-// registryHostFromRef extracts just the host[:port] from an image ref such as
-// "registry.example.com/repo:tag" or "registry.example.com/repo@sha256:…".
-func registryHostFromRef(ref string) string {
-	// Add a dummy scheme so url.Parse works.
-	u, err := url.Parse("dummy://" + ref)
-	if err != nil {
-		return ""
-	}
-	return u.Host
 }
 
 // LazyCacheWarmer schedules background population of the on-disk cache for

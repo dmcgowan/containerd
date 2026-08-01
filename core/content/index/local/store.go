@@ -79,7 +79,7 @@ type Store struct {
 	db  Transactor
 
 	mu        sync.Mutex
-	ingests   map[string]*ingestState  // active ingests, keyed by ref
+	ingests   map[string]*ingestState    // active ingests, keyed by ref
 	fillGates map[fillChunkKey]*fillGate // in-flight FillChunk coalescing
 
 	// blobRemover, when set, is invoked by the GC collector for each indexed
@@ -331,13 +331,7 @@ func (s *Store) ReaderAt(ctx context.Context, desc ocispec.Descriptor) (content.
 		size = meta.Size
 	}
 
-	// Determine blob-section offset: if loc.End is 0 the index runs to end
-	// of blob, so use the recorded blob size as the actual end.
 	blobSectionOffset := loc.Offset
-	actualEnd := loc.End
-	if actualEnd == 0 {
-		actualEnd = size
-	}
 
 	// Load the chunk-index payload from the content store and parse it.
 	indexPayload, err := s.readContentEntry(ctx, meta.IndexDigest)
@@ -556,10 +550,7 @@ func (r *assembledReader) ReadAt(p []byte, off int64) (int, error) {
 		withinSeg := off - seg.start
 		segLen := seg.end - seg.start
 		remaining := segLen - withinSeg
-		need := int64(len(p) - written)
-		if need > remaining {
-			need = remaining
-		}
+		need := min(int64(len(p)-written), remaining)
 
 		switch seg.kind {
 		case segChunk:

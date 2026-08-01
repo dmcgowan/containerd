@@ -22,12 +22,12 @@
 //
 //   - plugins/mount/block         — loop-mounts the backing file
 //   - plugins/snapshots/erofs     — emits the backing-file path in the block
-//                                   mount descriptor's Source field
+//     mount descriptor's Source field
 //   - plugins/services/blockcache — relays Fill requests from the shim
-//                                   fanotify supervisor to the cache
+//     fanotify supervisor to the cache
 //   - plugins/transfer            — calls Warm after lazy pull so chunks
-//                                   stream into the cache in the background
-//                                   before the container is run
+//     stream into the cache in the background
+//     before the container is run
 //
 // The cache holds no garbage-collection state of its own.  It is a pure
 // digest-keyed byte store (<root>/blobs/<hex>/{data,present.bm}).  Lifetime is

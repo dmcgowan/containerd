@@ -1,3 +1,5 @@
+//go:build !linux
+
 /*
    Copyright The containerd Authors.
 
@@ -13,8 +15,6 @@
    See the License for the specific language governing permissions and
    limitations under the License.
 */
-
-//go:build !linux
 
 // pull_lazy_other.go provides a no-op stub for non-Linux platforms.
 // Lazy layer ingest requires Linux-specific facilities (EROFS kernel module,

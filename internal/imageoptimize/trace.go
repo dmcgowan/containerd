@@ -53,9 +53,9 @@ type TraceEvent struct {
 	// per blob is by Seq ascending; the optimizer relies on this.
 	Seq uint64 `json:"seq"`
 
-	// TsNs is the nanoseconds elapsed since the blob's first event.
+	// TSNs is the nanoseconds elapsed since the blob's first event.
 	// Optional; the optimizer falls back to Seq when zero.
-	TsNs int64 `json:"ts_ns,omitempty"`
+	TSNs int64 `json:"ts_ns,omitempty"`
 
 	// Off, Len: uncompressed byte range the kernel demanded.
 	Off int64 `json:"off"`

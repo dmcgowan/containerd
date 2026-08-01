@@ -1,3 +1,5 @@
+//go:build !linux
+
 /*
    Copyright The containerd Authors.
 
@@ -14,15 +16,13 @@
    limitations under the License.
 */
 
-//go:build !linux
-
 package block
 
 import (
 	"context"
 
-	"github.com/containerd/containerd/v2/core/content/index/cache"
 	contentindex "github.com/containerd/containerd/v2/core/content/index"
+	"github.com/containerd/containerd/v2/core/content/index/cache"
 	coremount "github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/errdefs"
 )

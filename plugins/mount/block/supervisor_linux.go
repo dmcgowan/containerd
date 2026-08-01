@@ -1,3 +1,5 @@
+//go:build linux
+
 /*
    Copyright The containerd Authors.
 
@@ -28,8 +30,6 @@
 // Once every chunk is present the supervisor removes the fanotify mark, after
 // which the mount behaves identically to a fully-populated non-lazy mount with
 // no ongoing goroutine overhead.
-
-//go:build linux
 
 package block
 
@@ -216,9 +216,7 @@ func newDaemonSupervisor(ctx context.Context, mp, backingFile, blockID string, h
 	// strict sequential order (0..N-1), and yields to fanotify via
 	// inflight coalescing whenever a foreground event lands on a
 	// chunk the warmer is currently filling.
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		if err := s.handle.WarmAll(s.warmCtx); err != nil && s.warmCtx.Err() == nil {
 			log.G(s.ctx).WithError(err).WithField("blob", s.blockID).
 				Warn("[lazy-viz-debug] supervisor warmer exited with error")
@@ -226,7 +224,7 @@ func newDaemonSupervisor(ctx context.Context, mp, backingFile, blockID string, h
 			log.G(s.ctx).WithField("blob", s.blockID).
 				Info("[lazy-viz-debug] supervisor warmer exited")
 		}
-	}()
+	})
 
 	return s, nil
 }
@@ -238,11 +236,11 @@ func (s *daemonSupervisor) stop() {
 	fills := s.fillsSent.Load()
 	denied := s.deniedErrors.Load()
 	log.G(s.ctx).WithFields(log.Fields{
-		"blob":           s.blockID,
-		"events":         evs,
-		"fills_sent":     fills,
-		"denied_errors":  denied,
-		"all_present":    s.handle.AllPresent(),
+		"blob":          s.blockID,
+		"events":        evs,
+		"fills_sent":    fills,
+		"denied_errors": denied,
+		"all_present":   s.handle.AllPresent(),
 	}).Info("block supervisor: stopping")
 
 	s.cancel()

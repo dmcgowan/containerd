@@ -39,10 +39,10 @@
 // so); this writer only emits the hash tree, starting at hash_offset (=
 // the EROFS data size). To use it in a pipeline:
 //
-//	1. Write EROFS data to the underlying output.
-//	2. Pipe the same data through VerityWriter to accumulate hashes.
-//	3. Call Flush() once all data bytes have been written; it appends the
-//	   hash tree to the underlying output and returns the root hash.
+//  1. Write EROFS data to the underlying output.
+//  2. Pipe the same data through VerityWriter to accumulate hashes.
+//  3. Call Flush() once all data bytes have been written; it appends the
+//     hash tree to the underlying output and returns the root hash.
 package erofsutils
 
 import (
@@ -193,7 +193,7 @@ func (vw *VerityWriter) Flush() (*DmVerityResult, error) {
 			break
 		}
 		next := make([]byte, 0, nBlocks*digestSize)
-		for i := 0; i < nBlocks; i++ {
+		for i := range nBlocks {
 			blk := prev[i*vw.blockSize : (i+1)*vw.blockSize]
 			next = append(next, blockHash(blk)...)
 		}

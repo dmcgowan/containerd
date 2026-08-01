@@ -31,6 +31,7 @@ package local
 import (
 	"context"
 	"fmt"
+	"net/url"
 
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
@@ -44,6 +45,25 @@ import (
 	"github.com/containerd/containerd/v2/core/remotes"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 )
+
+// providerPersister is an optional interface a lazy index store may implement
+// to persist registry-provider reconstruction metadata (the registry ref and,
+// when supplied, an encrypted credential) so chunk filling can survive a
+// daemon restart.  The local indexed-content store satisfies it.
+type providerPersister interface {
+	PutProvider(ctx context.Context, name, ref string, cred []byte) error
+}
+
+// registryHostFromRef extracts just the host[:port] from an image ref such as
+// "registry.example.com/repo:tag" or "registry.example.com/repo@sha256:…".
+func registryHostFromRef(ref string) string {
+	// Add a dummy scheme so url.Parse works.
+	u, err := url.Parse("dummy://" + ref)
+	if err != nil {
+		return ""
+	}
+	return u.Host
+}
 
 // lazyLayerHandler returns an images.Handler that routes eligible layers
 // through lazy ingest, falling back to eager fetch for non-eligible content.

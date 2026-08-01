@@ -811,7 +811,7 @@ func (s *snapshotter) mounts(snap storage.Snapshot, info snapshots.Info, parents
 			return nil, err
 		} else if ok {
 			if snap.Kind != snapshots.KindView {
-				return nil, fmt.Errorf("only works for snapshots.KindView on a committed snapshot")
+				return nil, errors.New("only works for snapshots.KindView on a committed snapshot")
 			}
 			return []mount.Mount{m}, nil
 		}

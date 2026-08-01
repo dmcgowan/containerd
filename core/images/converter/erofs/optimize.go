@@ -33,8 +33,8 @@ import (
 	"github.com/containerd/containerd/v2/internal/imageoptimize"
 	"github.com/containerd/errdefs"
 	"github.com/containerd/log"
-	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/opencontainers/go-digest"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // OptimizeOptions configures LayerConvertFuncOptimize.

@@ -34,7 +34,7 @@ import (
 // separately (see readChunkDigests / writeChunkDigests / readExtras / writeExtras).
 type blobMeta struct {
 	Size             int64
-	UncompressedSize int64         // total uncompressed bytes; equals chunk-index header's UncompressedSize
+	UncompressedSize int64 // total uncompressed bytes; equals chunk-index header's UncompressedSize
 	MediaType        string
 	Provider         string
 	IndexDigest      digest.Digest // content-store digest of the chunk-index payload entry
