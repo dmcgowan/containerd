@@ -48,11 +48,15 @@ func TestDMVerity(t *testing.T) {
 		assert.NoError(t, err)
 	})
 
-	// The stack is no-superblock only: the merkle tree is stored on the
-	// same device as the data, starting at hashOffset (= the data extent),
-	// and Open reconstructs every parameter from (hashOffset, blockSize).
-	// This mirrors exactly how the block-mount / EROFS-mount handlers open
-	// a converted verity layer.
+	// The lazy/chunked stack (block-mount and EROFS-mount lazy handlers)
+	// uses no-superblock mode exclusively: the merkle tree is stored on
+	// the same device as the data, starting at hashOffset (= the data
+	// extent), and Open reconstructs every parameter from (hashOffset,
+	// blockSize) via opts.NoSuperblock=true — there is no on-disk
+	// superblock to read them from. Open also still supports classic
+	// superblock mode (opts == nil or opts.NoSuperblock == false), which
+	// plugins/mount/erofs's eager (non-lazy) EROFS+verity path uses; see
+	// Open's doc comment for why both modes coexist.
 	t.Run("NoSuperblock_SameDevice_RoundTrip", func(t *testing.T) {
 		tempDir := t.TempDir()
 		_, loopDevice := createLoopbackDevice(t, tempDir, "1Mb")
@@ -72,7 +76,7 @@ func TestDMVerity(t *testing.T) {
 		// opts; NoSuperblock is unconditional inside Open.
 		deviceName := testDeviceName + "-nosb-same"
 		devicePath, err := Open(loopDevice, deviceName, loopDevice, rootHash, hashOffset,
-			&DmverityOptions{DataBlockSize: 4096, HashBlockSize: 4096, HashOffset: hashOffset})
+			&DmverityOptions{DataBlockSize: 4096, HashBlockSize: 4096, HashOffset: hashOffset, NoSuperblock: true})
 		assert.NoError(t, err)
 		assert.Equal(t, "/dev/mapper/"+deviceName, devicePath)
 
@@ -235,9 +239,12 @@ func TestErrorHandling(t *testing.T) {
 
 	t.Run("Open_ZeroHashOffset", func(t *testing.T) {
 		// No-superblock open requires a non-zero hashOffset (the tree
-		// location); zero is rejected before any device I/O.
+		// location); zero is rejected before any device I/O. Only
+		// reachable in no-superblock mode — superblock mode (the
+		// default when opts.NoSuperblock is false) has no such
+		// upfront check, since it reads parameters from the device.
 		dataFile := createTempFile(t, nil)
-		_, err := Open(dataFile, "test-device", dataFile, "abc123def456", 0, nil)
+		_, err := Open(dataFile, "test-device", dataFile, "abc123def456", 0, &DmverityOptions{NoSuperblock: true})
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "hashOffset required")
 	})
@@ -245,6 +252,7 @@ func TestErrorHandling(t *testing.T) {
 	t.Run("Open_InvalidSalt", func(t *testing.T) {
 		dataFile := createTempFile(t, nil)
 		opts := DefaultDmverityOptions()
+		opts.NoSuperblock = true
 		opts.Salt = "invalid-hex-string"
 		// Non-zero, block-aligned hashOffset so parsing reaches the salt.
 		_, err := Open(dataFile, "test-device", dataFile, "abc123def456", 4096, opts)

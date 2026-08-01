@@ -31,7 +31,20 @@ import (
 	"github.com/containerd/containerd/v2/pkg/atomicfile"
 	"github.com/containerd/go-dmverity/pkg/utils"
 	"github.com/containerd/go-dmverity/pkg/verity"
+	"golang.org/x/sys/unix"
 )
+
+// isBlockDevice reports whether path is a block special file (as opposed to
+// a regular file needing a loop device). Best-effort: any stat failure is
+// treated as "not a block device" so the caller falls back to the existing
+// loop-wrapping path and surfaces a clearer error from SetupLoop itself.
+func isBlockDevice(path string) bool {
+	var st unix.Stat_t
+	if err := unix.Stat(path, &st); err != nil {
+		return false
+	}
+	return st.Mode&unix.S_IFMT == unix.S_IFBLK
+}
 
 func IsSupported() (bool, error) {
 	if _, err := os.Stat("/sys/module/dm_verity"); err != nil {
@@ -336,28 +349,49 @@ func Open(dataDevice string, name string, hashDevice string, rootHash string, ha
 		Autoclear: true,
 	}
 
-	dataLoop, err := mount.SetupLoop(dataDevice, loopParams)
-	if err != nil {
-		return "", fmt.Errorf("failed to setup loop device for data: %w", err)
+	// dataDevice/hashDevice is usually a regular file (the shared sparse
+	// backing file) that needs a loop device interposed so dm-verity has
+	// a block device to sit on top of. When the caller already has a
+	// real block device — e.g. a ublk device backed by ublkBackend,
+	// which itself serves the same backing file's bytes on demand —
+	// loop-wrapping it again would be redundant (a loop device whose
+	// backing "file" is itself another block device). Use the block
+	// device directly as dm-verity's target instead.
+	dataIsBlockDev := isBlockDevice(dataDevice)
+
+	var dataLoop *os.File
+	dataLoopDevice := dataDevice
+	if !dataIsBlockDev {
+		dataLoop, err = mount.SetupLoop(dataDevice, loopParams)
+		if err != nil {
+			return "", fmt.Errorf("failed to setup loop device for data: %w", err)
+		}
+		dataLoopDevice = dataLoop.Name()
 	}
-	dataLoopDevice := dataLoop.Name()
 
 	var hashLoop *os.File
 	var hashLoopDevice string
-	if hashDevice != dataDevice {
+	switch {
+	case hashDevice == dataDevice:
+		hashLoopDevice = dataLoopDevice
+	case isBlockDevice(hashDevice):
+		hashLoopDevice = hashDevice
+	default:
 		hashLoop, err = mount.SetupLoop(hashDevice, loopParams)
 		if err != nil {
-			dataLoop.Close()
+			if dataLoop != nil {
+				dataLoop.Close()
+			}
 			return "", fmt.Errorf("failed to setup loop device for hash: %w", err)
 		}
 		hashLoopDevice = hashLoop.Name()
-	} else {
-		hashLoopDevice = dataLoopDevice
 	}
 
 	devicePath, err := verity.Open(&params, name, dataLoopDevice, hashLoopDevice, rootDigest, "", nil)
 	if err != nil {
-		dataLoop.Close()
+		if dataLoop != nil {
+			dataLoop.Close()
+		}
 		if hashLoop != nil {
 			hashLoop.Close()
 		}
@@ -365,7 +399,9 @@ func Open(dataDevice string, name string, hashDevice string, rootHash string, ha
 	}
 
 	// Close file handles now that dm-verity holds a kernel reference to the loop devices.
-	dataLoop.Close()
+	if dataLoop != nil {
+		dataLoop.Close()
+	}
 	if hashLoop != nil {
 		hashLoop.Close()
 	}
