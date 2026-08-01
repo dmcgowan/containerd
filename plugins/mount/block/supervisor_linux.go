@@ -388,96 +388,122 @@ func (s *daemonSupervisor) eventLoop() {
 	}
 }
 
-func (s *daemonSupervisor) dispatch(buf []byte) {
+// parsedFanEvent is one decoded fanotify event from a raw read buffer.
+type parsedFanEvent struct {
+	// Mask is the event mask (e.g. unix.FAN_PRE_ACCESS).
+	Mask uint64
+	// Fd is the per-event file descriptor from the metadata (or FAN_NOFD).
+	Fd int32
+	// Pid is the pid/tid that caused the event.
+	Pid int32
+	// RangeFound is true when a FAN_EVENT_INFO_TYPE_RANGE record was present.
+	RangeFound bool
+	// Offset/Count come from the range record (valid only when RangeFound).
+	Offset uint64
+	Count  uint64
+	// InfoTypes lists every info-record type seen, in order (for diagnostics).
+	InfoTypes []uint8
+}
+
+// parseFanotifyEvents decodes a raw fanotify read buffer into a slice of
+// events.  It is a pure function (no I/O, no supervisor state) so the wire
+// parsing can be unit-tested against synthetic buffers.  Parsing stops at the
+// first malformed/truncated event, returning everything decoded so far plus
+// a boolean indicating whether truncation occurred.
+func parseFanotifyEvents(buf []byte) (events []parsedFanEvent, truncated bool) {
 	const metaSz = int(unsafe.Sizeof(unix.FanotifyEventMetadata{}))
 	off := 0
-	evCount := 0
 	for off+metaSz <= len(buf) {
 		evLen := int(binary.NativeEndian.Uint32(buf[off : off+4]))
 		if evLen < metaSz || off+evLen > len(buf) {
-			log.G(s.ctx).WithFields(log.Fields{
-				"blob":      s.blockID,
-				"ev_len":    evLen,
-				"off":       off,
-				"buf_len":   len(buf),
-				"ev_index":  evCount,
-			}).Warn("[lazy-viz-debug] dispatch: malformed/truncated event, stopping")
-			break
+			return events, true
 		}
 		meta := *(*unix.FanotifyEventMetadata)(unsafe.Pointer(&buf[off]))
+
+		ev := parsedFanEvent{
+			Mask: meta.Mask,
+			Fd:   meta.Fd,
+			Pid:  meta.Pid,
+		}
 
 		// Walk info records to find the FAN_EVENT_INFO_TYPE_RANGE record.
 		infoOff := off + metaSz
 		infoEnd := off + evLen
-		var rangeFound bool
-		var evOff, evRangeCount uint64
-		var infoTypes []uint8
-
 		for infoOff+4 <= infoEnd {
 			hdr := *(*fanInfoHeader)(unsafe.Pointer(&buf[infoOff]))
 			recLen := int(hdr.Len)
 			if recLen < 4 || infoOff+recLen > infoEnd {
 				break
 			}
-			infoTypes = append(infoTypes, hdr.InfoType)
+			ev.InfoTypes = append(ev.InfoTypes, hdr.InfoType)
 			if hdr.InfoType == unix.FAN_EVENT_INFO_TYPE_RANGE {
 				if recLen >= int(unsafe.Sizeof(fanInfoRange{})) {
 					ir := *(*fanInfoRange)(unsafe.Pointer(&buf[infoOff]))
-					evOff = ir.Offset
-					evRangeCount = ir.Count
-					rangeFound = true
+					ev.Offset = ir.Offset
+					ev.Count = ir.Count
+					ev.RangeFound = true
 				}
 			}
 			infoOff += recLen
 		}
 
+		events = append(events, ev)
+		off += evLen
+	}
+	return events, false
+}
+
+func (s *daemonSupervisor) dispatch(buf []byte) {
+	events, truncated := parseFanotifyEvents(buf)
+	if truncated {
+		log.G(s.ctx).WithFields(log.Fields{
+			"blob":    s.blockID,
+			"buf_len": len(buf),
+		}).Warn("[lazy-viz-debug] dispatch: malformed/truncated event, stopping")
+	}
+	for evCount, ev := range events {
 		log.G(s.ctx).WithFields(log.Fields{
 			"blob":        s.blockID,
 			"ev_index":    evCount,
-			"ev_len":      evLen,
-			"mask":        fmt.Sprintf("0x%x", meta.Mask),
-			"meta_fd":     meta.Fd,
-			"pid":         meta.Pid,
-			"range_found": rangeFound,
-			"range_off":   evOff,
-			"range_count": evRangeCount,
-			"info_types":  infoTypes,
+			"mask":        fmt.Sprintf("0x%x", ev.Mask),
+			"meta_fd":     ev.Fd,
+			"pid":         ev.Pid,
+			"range_found": ev.RangeFound,
+			"range_off":   ev.Offset,
+			"range_count": ev.Count,
+			"info_types":  ev.InfoTypes,
 		}).Info("[lazy-viz-debug] dispatch: event")
 
-		if meta.Mask&unix.FAN_PRE_ACCESS != 0 {
+		if ev.Mask&unix.FAN_PRE_ACCESS != 0 {
 			s.eventsReceived.Add(1)
 			// Mint a monotonic event sequence number BEFORE spawning
 			// the per-event goroutine so request/done log pairs
 			// share the same correlator and downstream parsers can
 			// derive a deterministic load-order trace.
 			seq := s.eventSeq.Add(1)
-			if rangeFound {
-				eventFd := meta.Fd
-				go s.handleEvent(seq, meta.Pid, eventFd, evOff, evRangeCount)
+			if ev.RangeFound {
+				go s.handleEvent(seq, ev.Pid, ev.Fd, ev.Offset, ev.Count)
 			} else {
 				// No range info — allow unconditionally (conservative).
 				log.G(s.ctx).WithFields(log.Fields{
 					"blob":      s.blockID,
 					"event_seq": seq,
-					"pid":       meta.Pid,
-					"meta_fd":   meta.Fd,
+					"pid":       ev.Pid,
+					"meta_fd":   ev.Fd,
 				}).Info("[lazy-viz] fanotify_event_no_range")
-				s.respond(meta.Fd, unix.FAN_ALLOW)
+				s.respond(ev.Fd, unix.FAN_ALLOW)
 			}
 		} else {
 			// Unknown event type — log and close fd if valid.
 			log.G(s.ctx).WithFields(log.Fields{
 				"blob":    s.blockID,
-				"mask":    fmt.Sprintf("0x%x", meta.Mask),
-				"meta_fd": meta.Fd,
+				"mask":    fmt.Sprintf("0x%x", ev.Mask),
+				"meta_fd": ev.Fd,
 			}).Warn("[lazy-viz-debug] dispatch: non-PRE_ACCESS event received")
-			if meta.Fd >= 0 {
-				unix.Close(int(meta.Fd))
+			if ev.Fd >= 0 {
+				unix.Close(int(ev.Fd))
 			}
 		}
-
-		off += evLen
-		evCount++
 	}
 }
 
