@@ -117,6 +117,42 @@ type sharedSupervisor struct {
 	refCount int
 }
 
+// SupervisorStats reports the fanotify supervisor counters for a blockID.
+// Present is false when no supervisor is (or was) installed for that block —
+// e.g. the mount took the eager (fully-populated) path.  Intended for
+// observability and for tests that assert on-demand fills actually fired.
+type SupervisorStats struct {
+	Present        bool
+	EventsReceived uint64
+	FillsSent      uint64
+	DeniedErrors   uint64
+}
+
+// FanotifyPreContentSupported reports whether the running kernel supports the
+// FAN_CLASS_PRE_CONTENT fanotify class (Linux ≥ 6.13) required by the lazy
+// on-demand fill path.  Exported for tests that gate on the mechanism.
+func FanotifyPreContentSupported() bool {
+	return isFanotifyPreContentSupported()
+}
+
+// SupervisorStats returns the current fanotify supervisor counters for the
+// given blockID (digest string).  The supervisor lives as long as the block
+// is mounted; after Unmount the entry is gone and Present is false.
+func (h *Handler) SupervisorStats(blockID string) SupervisorStats {
+	h.mu.Lock()
+	ss, ok := h.supervisors[blockID]
+	h.mu.Unlock()
+	if !ok || ss == nil || ss.sup == nil {
+		return SupervisorStats{}
+	}
+	return SupervisorStats{
+		Present:        true,
+		EventsReceived: ss.sup.eventsReceived.Load(),
+		FillsSent:      ss.sup.fillsSent.Load(),
+		DeniedErrors:   ss.sup.deniedErrors.Load(),
+	}
+}
+
 // NewHandler returns a Handler that uses store to look up blobs and c as the
 // sparse-file cache.
 func NewHandler(store contentindex.Store, c cache.Cache) *Handler {
@@ -493,7 +529,7 @@ func (h *Handler) Mount(ctx context.Context, m coremount.Mount, mp string, _ []c
 			log.G(ctx).WithFields(log.Fields{
 				"block":       blockID,
 				"hash_offset": verityHashOffset,
-			}).Warn("block: dm-verity is not supported on the lazy path (see contrib/designs/lazy-erofs-dmverity.md); mounting WITHOUT integrity verification")
+			}).Warn("block: dm-verity is incompatible with lazy loading (see contrib/designs/lazy-erofs-dmverity.md); mounting without kernel dm-verity — per-chunk digest integrity is still enforced at fill time (verified against the signed chunk index)")
 			verityRequested = false
 			verityRoot = ""
 		}
