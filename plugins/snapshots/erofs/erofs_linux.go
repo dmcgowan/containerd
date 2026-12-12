@@ -46,7 +46,7 @@ func FindErofs() bool {
 	return bytes.Contains(fs, []byte("\terofs\n"))
 }
 
-func checkCompatibility(root string) error {
+func checkCompatibility(root string, requireKernel bool) error {
 	supportsDType, err := fs.SupportsDType(root)
 	if err != nil {
 		return err
@@ -55,7 +55,7 @@ func checkCompatibility(root string) error {
 		return fmt.Errorf("%s does not support d_type. If the backing filesystem is xfs, please reformat with ftype=1 to enable d_type support", root)
 	}
 
-	if !FindErofs() {
+	if requireKernel && !FindErofs() {
 		return fmt.Errorf("EROFS unsupported, please `modprobe erofs`: %w", plugin.ErrSkipPlugin)
 	}
 

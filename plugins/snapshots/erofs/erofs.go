@@ -56,6 +56,8 @@ type SnapshotterConfig struct {
 	setImmutable bool
 	// fsyncOnCommit enables fsyncing a snapshot's directory before the snapshot is committed
 	fsyncOnCommit bool
+	// skipKernelCheck skips the check that the host kernel supports EROFS
+	skipKernelCheck bool
 	// defaultSize creates a default size writable layer for active snapshots
 	defaultSize int64
 	remapIDs    bool
@@ -93,6 +95,15 @@ func WithFsverity() Opt {
 func WithImmutable() Opt {
 	return func(config *SnapshotterConfig) {
 		config.setImmutable = true
+	}
+}
+
+// WithoutKernelCheck skips the check that the host kernel supports EROFS.
+// Use it when every consumer of the snapshotter's mounts reads EROFS in
+// userspace, for example a shim that serves layers over FUSE.
+func WithoutKernelCheck() Opt {
+	return func(config *SnapshotterConfig) {
+		config.skipKernelCheck = true
 	}
 }
 
@@ -199,7 +210,7 @@ func NewSnapshotter(root string, opts ...Opt) (snapshots.Snapshotter, error) {
 
 	if config.defaultSize == 0 {
 		// If not block mode, check root compatibility
-		if err := checkCompatibility(root); err != nil {
+		if err := checkCompatibility(root, !config.skipKernelCheck); err != nil {
 			return nil, err
 		}
 	}

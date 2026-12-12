@@ -55,6 +55,11 @@ type Config struct {
 	// FsyncOnCommit enables fsyncing a snapshot's directory before the snapshot is committed
 	FsyncOnCommit bool `toml:"fsync_on_commit"`
 
+	// SkipKernelCheck loads the snapshotter on a host whose kernel does not
+	// support EROFS. Mounts are then only usable by consumers that read EROFS
+	// in userspace, such as a shim serving layers over FUSE.
+	SkipKernelCheck bool `toml:"skip_kernel_check"`
+
 	// DefaultSize is the default size of a writable layer in string
 	DefaultSize string `toml:"default_size"`
 
@@ -118,6 +123,9 @@ func init() {
 				opts = append(opts, erofs.WithImmutable())
 			}
 
+			if config.SkipKernelCheck {
+				opts = append(opts, erofs.WithoutKernelCheck())
+			}
 			if config.FsyncOnCommit {
 				opts = append(opts, erofs.WithFsyncOnCommit())
 			}

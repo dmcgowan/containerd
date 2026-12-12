@@ -29,7 +29,7 @@ import (
 // adjusted in the user configuration or per snapshot.
 const defaultWritableSize = 64 * 1024 * 1024
 
-func checkCompatibility(root string) error {
+func checkCompatibility(root string, requireKernel bool) error {
 	return nil
 }
 
