@@ -46,19 +46,50 @@ import (
 	"github.com/containerd/containerd/v2/pkg/stdio"
 )
 
-// blockHandler is the shim-side block mount handler, shared across all
-// containers in this shim instance.  Initialised lazily on first use.
+// RootfsMounter mounts the parts of a container's rootfs that the default
+// mounter (mount.All) cannot, such as block mounts that need a userspace
+// server.
+type RootfsMounter interface {
+	// MountRootfs mounts what it handles of mounts at rootfs, using workdir
+	// for state, and returns the mounts left for mount.All. It may return
+	// mounts unchanged.
+	MountRootfs(ctx context.Context, mounts []*apitypes.Mount, rootfs, workdir string) ([]*apitypes.Mount, error)
+	// UnmountRootfs releases what MountRootfs set up for rootfs. It is called
+	// after the rootfs has been unmounted.
+	UnmountRootfs(ctx context.Context, rootfs string) error
+}
+
 var (
-	blockHandlerOnce sync.Once
-	blockHandlerInst *blockmount.Handler
+	rootfsMounterOnce sync.Once
+	rootfsMounter     RootfsMounter
 )
 
-func getBlockHandler() *blockmount.Handler {
-	blockHandlerOnce.Do(func() {
-		ttrpcAddr := os.Getenv("TTRPC_ADDRESS")
-		blockHandlerInst = blockmount.NewHandler(ttrpcAddr)
+// SetRootfsMounter replaces the shim's rootfs mounter. It must be called
+// before the shim serves any request. The default mounter handles block
+// mounts with a loop device filled on demand through the BlockCache service.
+func SetRootfsMounter(m RootfsMounter) {
+	rootfsMounterOnce.Do(func() {})
+	rootfsMounter = m
+}
+
+func getRootfsMounter() RootfsMounter {
+	rootfsMounterOnce.Do(func() {
+		rootfsMounter = blockMounter{blockmount.NewHandler(os.Getenv("TTRPC_ADDRESS"))}
 	})
-	return blockHandlerInst
+	return rootfsMounter
+}
+
+// blockMounter adapts the block mount handler to RootfsMounter.
+type blockMounter struct {
+	h *blockmount.Handler
+}
+
+func (b blockMounter) MountRootfs(ctx context.Context, mounts []*apitypes.Mount, rootfs, workdir string) ([]*apitypes.Mount, error) {
+	return b.h.MountAll(ctx, mounts, rootfs, workdir)
+}
+
+func (b blockMounter) UnmountRootfs(ctx context.Context, rootfs string) error {
+	return b.h.Unmount(ctx, rootfs)
 }
 
 // NewContainer returns a new runc container
@@ -77,6 +108,12 @@ func NewContainer(ctx context.Context, platform stdio.Platform, r *task.CreateTa
 		if v != nil {
 			opts = v.(*options.Options)
 		}
+	}
+
+	// A shim running as an unprivileged user cannot hand the process I/O to
+	// another owner; the I/O is owned by the shim's user unless set.
+	if uid := os.Getuid(); uid != 0 && opts.IoUid == 0 && opts.IoGid == 0 {
+		opts.IoUid, opts.IoGid = uint32(uid), uint32(os.Getgid())
 	}
 
 	var pmounts []process.Mount
@@ -119,13 +156,8 @@ func NewContainer(ctx context.Context, platform stdio.Platform, r *task.CreateTa
 		return nil, err
 	}
 
-	// ── Block mount dispatch ──────────────────────────────────────────────────
-	// Block-type mounts are handled by the shim's block mount handler which
-	// manages the loop device, optional on-demand fill via the BlockCache
-	// ttrpc service, and (when supported) a fanotify supervisor.
-	//
-	// Non-block mounts are passed through to mount.All as before.
-	// This mirrors the nerdbox mountutil pattern: iterate and dispatch by type.
+	// The rootfs mounter handles the mounts it knows (block mounts by
+	// default); the rest are passed to mount.All.
 	var apiMounts []*apitypes.Mount
 	for _, pm := range pmounts {
 		apiMounts = append(apiMounts, &apitypes.Mount{
@@ -136,16 +168,15 @@ func NewContainer(ctx context.Context, platform stdio.Platform, r *task.CreateTa
 		})
 	}
 
-	bh := getBlockHandler()
-	remainingAPIMounts, err := bh.MountAll(ctx, apiMounts, rootfs, filepath.Join(r.Bundle, "work"))
+	rm := getRootfsMounter()
+	remainingAPIMounts, err := rm.MountRootfs(ctx, apiMounts, rootfs, filepath.Join(r.Bundle, "work"))
 	if err != nil {
-		return nil, fmt.Errorf("block mount setup: %w", err)
+		return nil, fmt.Errorf("rootfs mount setup: %w", err)
 	}
 	defer func() {
 		if retErr != nil {
-			// Unmount any block mounts we successfully activated.
-			if uerr := bh.Unmount(ctx, rootfs); uerr != nil {
-				log.G(ctx).WithError(uerr).Warn("failed to cleanup block mount on error")
+			if uerr := rm.UnmountRootfs(ctx, rootfs); uerr != nil {
+				log.G(ctx).WithError(uerr).Warn("failed to clean up rootfs mounter on error")
 			}
 		}
 	}()
@@ -417,6 +448,8 @@ func (c *Container) Delete(ctx context.Context, r *task.DeleteRequest) (process.
 	}
 	if r.ExecID != "" {
 		c.ProcessRemove(r.ExecID)
+	} else if err := getRootfsMounter().UnmountRootfs(ctx, filepath.Join(c.Bundle, "rootfs")); err != nil {
+		log.G(ctx).WithError(err).Warn("failed to clean up rootfs mounter")
 	}
 	return p, nil
 }
