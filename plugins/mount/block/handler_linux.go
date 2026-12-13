@@ -401,6 +401,11 @@ func (h *Handler) Mount(ctx context.Context, m coremount.Mount, mp string, _ []c
 			// Generic VFS flags — set via mount(2) flags arg, not data string.
 			continue
 		}
+		if strings.HasPrefix(opt, "X-containerd.") {
+			// Options for other consumers, such as the BlockFill
+			// socket; never passed to mount(2).
+			continue
+		}
 		extraOpts = append(extraOpts, opt)
 	}
 

@@ -40,6 +40,7 @@ import (
 	"github.com/containerd/containerd/v2/internal/erofsutils"
 	"github.com/containerd/containerd/v2/internal/fsverity"
 	"github.com/containerd/containerd/v2/internal/userns"
+	"github.com/containerd/containerd/v2/pkg/blockfill"
 	blockplugin "github.com/containerd/containerd/v2/plugins/mount/block"
 )
 
@@ -610,6 +611,7 @@ func (s *snapshotter) newBlockMount(snapID, blobDigest string) mount.Mount {
 	extraOpts := []string{
 		"blockid=" + blobDigest,
 		"fill=sparse",
+		blockfill.Option,
 	}
 	if v, ok := s.readLayerDmverity(snapID); ok {
 		extraOpts = append(extraOpts, blockplugin.DmVerityOpts(blockplugin.DmVerityOptions{

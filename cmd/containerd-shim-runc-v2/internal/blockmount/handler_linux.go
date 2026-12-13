@@ -198,6 +198,11 @@ func (h *Handler) mount(ctx context.Context, m *apitypes.Mount, rootfs, mdir str
 			verityBlockSize = uint32(n)
 			continue
 		}
+		if strings.HasPrefix(opt, "X-containerd.") {
+			// Options for other consumers, such as the BlockFill
+			// socket; never passed to mount(2).
+			continue
+		}
 		extraOpts = append(extraOpts, opt)
 	}
 	if blockID == "" {
