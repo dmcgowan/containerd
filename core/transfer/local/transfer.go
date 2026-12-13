@@ -62,25 +62,18 @@ type credentialProvider interface {
 }
 
 // LazyCacheWarmer schedules background population of the on-disk cache for
-// a lazy-ingested blob.  When configured, the lazy-pull path invokes Warm
-// after a successful WriteLazy so the sparse cache file is opportunistically
-// filled (at PriorityBackground) before the container is actually run.
-// The block-mount handler's foreground EnsureAll then finds the file already
-// populated and the mount completes effectively instantly.
+// a lazy-ingested blob.
 //
-// PrepareForFSView, when implemented, additionally pre-warms the EROFS
-// superblock + inode-table region synchronously before returning.  This
-// makes the backing file directly usable as an io.ReaderAt by go-erofs:
-// the client-side fsview/block handler can resolve /etc/passwd /
-// /etc/group from the sparse file without triggering a kernel mount.
-// Implementations that don't (or can't) pre-warm the metadata region
-// should still implement the method as a no-op.
+// Prepare creates the cache entry of a lazy-ingested blob, its sparse data
+// file and BlockFill socket, so mounts of the layer can be read. The
+// lazy-pull path calls it after a successful WriteLazy, before the layer is
+// unpacked.
 //
 // The interface mirrors core/content/index/cache.Warmer but is restated here
 // to avoid a transfer→cache import.
 type LazyCacheWarmer interface {
 	Warm(ctx context.Context, desc ocispec.Descriptor, p contentindex.ByteProvider) error
-	PrepareForFSView(ctx context.Context, desc ocispec.Descriptor, p contentindex.ByteProvider) error
+	Prepare(ctx context.Context, desc ocispec.Descriptor, p contentindex.ByteProvider) error
 }
 
 type localTransferService struct {

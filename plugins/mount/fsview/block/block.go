@@ -14,34 +14,22 @@
    limitations under the License.
 */
 
-// Package block registers an fsview.FSHandler for `type="block"` mounts
-// — the lazy/sparse EROFS layout used by the block mount handler.  When
-// the spec builder calls fsview.FSMounts (pkg/oci/spec_opts.go:withReadonlyFS)
-// to resolve username → UID/GID from /etc/passwd / /etc/group, the
-// previous behaviour was to mount the snapshot via the daemon
-// MountManager.Activate path, run the lookup, and immediately
-// Deactivate — a full kernel mount + bind mount round-trip per
-// container start.
+// Package block registers an fsview.FSHandler for `type="block"` mounts,
+// the lazily filled EROFS images served by the block mount handler. The
+// spec builder (pkg/oci/spec_opts.go:withReadonlyFS) uses it to resolve
+// users and groups from /etc/passwd and /etc/group without mounting the
+// image.
 //
-// With this handler registered, the spec builder takes a pure
-// io.ReaderAt path instead: open the sparse backing file directly and
-// hand it to go-erofs (github.com/erofs/go-erofs).  The
-// `cache.LocalCache.PrepareForFSView` step that ran during the lazy
-// pull synchronously warmed the EROFS superblock and inode-table
-// region, so the small reads go-erofs performs to resolve /etc/passwd
-// / /etc/group hit already-resident pages in the sparse file.  No
-// kernel mount, no fanotify supervisor cycle, no MountManager round
-// trip — and no second "spec-build" mount on every `ctr run`.
+// A mount marked with the BlockFill option is read through the socket next
+// to its source, so every range
+// read is filled first. Other block mounts are read directly.
 //
-// Fallback: if erofs.Open fails (image not yet pre-warmed, sparse zero
-// superblock, image isn't actually EROFS), the handler returns
-// errdefs.ErrNotImplemented and the spec builder falls back to the
-// MountManager-based path it always used.  This guarantees container
-// startup correctness even in transient states where the pre-warm
-// hasn't completed yet.
+// If the image cannot be opened as EROFS, the handler returns
+// errdefs.ErrNotImplemented and the spec builder falls back to mounting.
 package block
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -50,6 +38,7 @@ import (
 
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/internal/fsview"
+	"github.com/containerd/containerd/v2/pkg/blockfill"
 	"github.com/containerd/errdefs"
 	"github.com/erofs/go-erofs"
 )
@@ -66,50 +55,46 @@ func init() {
 	})
 }
 
-// handleMount opens the sparse backing file directly via go-erofs.  No
-// kernel mount, no MountManager.Activate, no daemon RPC — just an
-// io.ReaderAt over the local file.  Path-resolution reads issued by
-// go-erofs go straight to the underlying file's ReadAt; the
-// pre-warming step that ran during lazy pull (see
-// cache.LocalCache.PrepareForFSView) made the EROFS superblock and the
-// inode-table region resident in the sparse file, so the small reads
-// needed to walk /etc/passwd / /etc/group hit real bytes.
+// handleMount opens the image of a block mount as an EROFS file system.
 func handleMount(m mount.Mount) (fsview.View, error) {
 	if m.Type != MountType {
 		return nil, errdefs.ErrNotImplemented
 	}
 
-	// Backing file path is the mount source — the same path the daemon
-	// block handler passes to unix.Mount for the kernel mount.  Cache
-	// files are mode 0644 / dirs 0755 (see plugins/cache/plugin/plugin.go
-	// + core/content/index/cache/{cache,handle,bitmap}.go) so this open
-	// succeeds even when the daemon runs as root and the spec builder
-	// runs as the invoking user.
-	f, err := os.Open(m.Source)
-	if err != nil {
-		// Path doesn't exist or perm denied — let the MountManager
-		// path try; it has its own error surface.
-		return nil, errdefs.ErrNotImplemented
+	var (
+		ra io.ReaderAt
+		c  io.Closer
+	)
+	if blockfill.Enabled(m.Options) {
+		// fsview has no context; a read waits while the daemon is down.
+		src, err := blockfill.Open(context.Background(), m.Source)
+		if err != nil {
+			return nil, errdefs.ErrNotImplemented
+		}
+		ra, c = src, src
+	} else {
+		f, err := os.Open(m.Source)
+		if err != nil {
+			return nil, errdefs.ErrNotImplemented
+		}
+		ra, c = f, f
 	}
 
-	efs, err := erofs.Open(f)
+	efs, err := erofs.Open(ra)
 	if err != nil {
-		// SB is sparse zeros (PrepareForFSView didn't run, or hasn't
-		// finished, or the image isn't EROFS).  Fall back to the
-		// kernel-mount path so container start still succeeds.
-		f.Close()
+		c.Close()
 		return nil, errdefs.ErrNotImplemented
 	}
 
 	rlfs, ok := efs.(fs.ReadLinkFS)
 	if !ok {
-		f.Close()
+		c.Close()
 		return nil, fmt.Errorf("block fsview: filesystem does not implement fs.ReadLinkFS: %w", errdefs.ErrNotImplemented)
 	}
 
 	return &blockView{
 		ReadLinkFS: rlfs,
-		closers:    []io.Closer{f},
+		closers:    []io.Closer{c},
 	}, nil
 }
 

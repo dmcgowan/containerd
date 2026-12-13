@@ -66,6 +66,13 @@ type blobRemoverSetter interface {
 	SetBlobRemover(func(digest.Digest) error)
 }
 
+// Config configures the cache.
+type Config struct {
+	// BackgroundFill fills the rest of a lazily loaded blob in the
+	// background once a BlockFill client connects to it.
+	BackgroundFill bool `toml:"background_fill"`
+}
+
 func init() {
 	registry.Register(&plugin.Registration{
 		Type: plugins.CachePlugin,
@@ -74,6 +81,7 @@ func init() {
 			plugins.ContentPlugin,
 			plugins.ContentIndexPlugin,
 		},
+		Config: &Config{BackgroundFill: true},
 		InitFn: func(ic *plugin.InitContext) (any, error) {
 			cs, err := ic.GetSingle(plugins.ContentPlugin)
 			if err != nil {
@@ -108,6 +116,10 @@ func init() {
 			}
 
 			c := cache.New(root, indexStore, contentStore)
+			c.BackgroundFill = ic.Config.(*Config).BackgroundFill
+			if err := c.Recover(ic.Context); err != nil {
+				return nil, fmt.Errorf("cache plugin: recover fill sockets: %w", err)
+			}
 
 			// The cache holds no GC state of its own.  Instead, register its
 			// Remove with the indexed-content store so the store's GC

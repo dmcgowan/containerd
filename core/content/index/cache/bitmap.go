@@ -160,6 +160,22 @@ func (b *bitmap) persistWord(path string, idx int) error {
 	return b.f.Sync()
 }
 
+// sync writes every word and flushes the file to stable storage. Must be
+// called under blobState.mu.
+func (b *bitmap) sync() error {
+	if b == nil || b.f == nil {
+		return nil
+	}
+	buf := make([]byte, 8*len(b.words))
+	for i, w := range b.words {
+		binary.LittleEndian.PutUint64(buf[8*i:], w)
+	}
+	if _, err := b.f.WriteAt(buf, 0); err != nil {
+		return fmt.Errorf("bitmap: write: %w", err)
+	}
+	return b.f.Sync()
+}
+
 // close closes the backing file.
 func (b *bitmap) close() {
 	if b != nil && b.f != nil {

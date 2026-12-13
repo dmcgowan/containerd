@@ -43,7 +43,6 @@ import (
 	"github.com/containerd/containerd/v2/core/content/index/registry"
 	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/remotes"
-	"github.com/containerd/containerd/v2/pkg/namespaces"
 )
 
 // providerPersister is an optional interface a lazy index store may implement
@@ -102,7 +101,7 @@ func lazyLayerHandler(
 				if pt != nil {
 					pt.MarkExists(desc)
 				}
-				return nil, nil
+				return nil, prepare(ctx, warmer, desc, p)
 			}
 			return nil, fmt.Errorf("lazy ingest %s: %w", desc.Digest, err)
 		}
@@ -135,60 +134,24 @@ func lazyLayerHandler(
 			"provider": providerName,
 		}).Debug("lazy layer ingested (chunk-index only)")
 
-		// We deliberately DO NOT call warmer.Warm() at pull time.
-		//
-		// Pull-time Warm() used to spawn a non-cancellable
-		// PriorityBackground WarmAll goroutine that ran at
-		// concurrency=4 against the cache (`bgCtx` was a detached
-		// context).  For a typical EROFS layer (hundreds of chunks
-		// at ~500 ms each) it filled the entire image in ~150 s.
-		// If the user ran `ctr image pull --lazy IMG` and then
-		// `ctr run IMG` more than ~2 minutes later — or even
-		// less for smaller images — `handle.AllPresent()` would
-		// already be true at mount time.  The block-mount handler
-		// then took the EAGER branch
-		// (`plugins/mount/block/handler_linux.go::Mount` checks
-		// `!handle.AllPresent()` to enter the lazy path),
-		// installing NO fanotify supervisor and using a plain
-		// `unix.Mount` — i.e. lazy loading was silently disabled
-		// by a too-eager background warmer.
-		//
-		// The supervisor-time warmer (started inside
-		// `plugins/mount/block/supervisor_linux.go::newDaemonSupervisor`)
-		// covers the same warm-the-cold-tail job, but only runs
-		// while fanotify supervision is actually live.  That
-		// guarantees the warmer never outruns the workload's
-		// first `ctr run` and the lazy path is always taken
-		// when the kernel supports FAN_CLASS_PRE_CONTENT.
-		//
-		// We still PrepareForFSView at pull time: that warms just
-		// the SB + inode-table region (a few MiB) so the
-		// no-mount fsview/block spec-build path
-		// (`plugins/mount/fsview/block/`) works on the first
-		// `ctr run`.  This is far too little data to push the
-		// cache to AllPresent.
-		if warmer != nil {
-			prepareCtx := warmerDetachedCtx(ctx)
-			go func() {
-				if err := warmer.PrepareForFSView(prepareCtx, desc, p); err != nil {
-					log.G(prepareCtx).WithError(err).WithField("digest", desc.Digest).
-						Warn("cache prepare-for-fsview on pull failed; spec-build will fall back to kernel mount")
-				}
-			}()
-		}
-		return nil, nil
+		// The pull fills nothing: filling the whole layer here would make
+		// it complete before the first run. Background filling starts when
+		// a reader connects (cache background_fill).
+		return nil, prepare(ctx, warmer, desc, p)
 	})
 }
 
-// warmerDetachedCtx returns a context derived from context.Background
-// that preserves the namespace from `parent`.  Used for fire-and-forget
-// background work spawned from short-lived RPC contexts (e.g. the pull
-// path's PrepareForFSView).
-func warmerDetachedCtx(parent context.Context) context.Context {
-	if ns, ok := namespaces.Namespace(parent); ok {
-		return namespaces.WithNamespace(context.Background(), ns)
+// prepare creates the cache entry of a lazily ingested layer. The entry and
+// its BlockFill socket must exist before the layer is mounted: a reader that
+// finds no socket treats the data file as complete.
+func prepare(ctx context.Context, warmer LazyCacheWarmer, desc ocispec.Descriptor, p contentindex.ByteProvider) error {
+	if warmer == nil {
+		return nil
 	}
-	return context.Background()
+	if err := warmer.Prepare(ctx, desc, p); err != nil {
+		return fmt.Errorf("lazy ingest %s: %w", desc.Digest, err)
+	}
+	return nil
 }
 
 // lazyEligible returns true if desc is a layer that supports lazy ingest.

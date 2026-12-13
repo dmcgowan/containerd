@@ -30,7 +30,9 @@ import (
 
 	"github.com/containerd/containerd/v2/core/content"
 	contentindex "github.com/containerd/containerd/v2/core/content/index"
+	"github.com/containerd/containerd/v2/core/content/index/provider"
 	"github.com/containerd/containerd/v2/internal/netbudget"
+	"github.com/containerd/containerd/v2/pkg/blockfill"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/log"
 	"github.com/klauspost/compress/zstd"
@@ -44,6 +46,16 @@ type blobState struct {
 	store    contentindex.Store
 	cs       content.Store
 	dir      string
+
+	// providerName names the provider recorded at ingest. It is looked up
+	// when the blob was attached without a provider, as on recovery after
+	// a restart.
+	providerName string
+
+	// fill serves the BlockFill socket while the blob is incomplete; it
+	// holds fillRef so the blob stays attached until it is complete.
+	fill    *blockfill.Server
+	fillRef *handle
 
 	mu        sync.Mutex
 	refs      int
@@ -91,6 +103,7 @@ func (bs *blobState) init(ctx context.Context) error {
 	}
 	bs.numChunks = len(allChunks)
 	bs.chunkRefs = allChunks
+	bs.providerName = info.Provider
 
 	// Load missing chunks to seed the bitmap (absent chunks = not yet in content store).
 	missing, err := bs.store.MissingChunks(ctx, bs.desc.Digest)
@@ -796,7 +809,11 @@ func (h *handle) fillChunk(ctx context.Context, idx int, priority contentindex.P
 	// "bytes" as the chunk's on-blob size; "duration" wraps just the
 	// store.FillChunk call (= the network fetch).
 	fetchStart := time.Now()
-	if err := bs.store.FillChunk(ctx, bs.desc.Digest, idx, bs.provider, priority); err != nil {
+	p, err := bs.byteProvider()
+	if err != nil {
+		return fmt.Errorf("fill chunk %d: %w", idx, err)
+	}
+	if err := bs.store.FillChunk(ctx, bs.desc.Digest, idx, p, priority); err != nil {
 		return fmt.Errorf("fill chunk %d: %w", idx, err)
 	}
 	fetchDur := time.Since(fetchStart)
@@ -911,7 +928,10 @@ func (h *handle) fillBatch(ctx context.Context, indices []int, priority contenti
 			}
 
 			fetchStart := time.Now()
-			err := bs.store.FillBatch(ctx, bs.desc.Digest, runIdxs, bs.provider, priority)
+			p, err := bs.byteProvider()
+			if err == nil {
+				err = bs.store.FillBatch(ctx, bs.desc.Digest, runIdxs, p, priority)
+			}
 			fetchDur := time.Since(fetchStart)
 
 			if err != nil {
@@ -1028,7 +1048,82 @@ func (h *handle) persistFilledChunk(ctx context.Context, idx int) error {
 			return fmt.Errorf("persist bitmap after chunk %d: %w", idx, err)
 		}
 	}
+	bs.filled(ctx, c.Offset, c.Length)
 	return nil
+}
+
+// byteProvider returns the provider chunks are fetched from.
+func (bs *blobState) byteProvider() (contentindex.ByteProvider, error) {
+	bs.mu.Lock()
+	p := bs.provider
+	bs.mu.Unlock()
+	if p != nil {
+		return p, nil
+	}
+	p, err := provider.Global.Get(bs.providerName)
+	if err != nil {
+		return nil, fmt.Errorf("provider %q: %w", bs.providerName, err)
+	}
+	return p, nil
+}
+
+// allPresentLocked reports whether every chunk is resident. bs.mu must be
+// held.
+func (bs *blobState) allPresentLocked() bool {
+	for i := 0; i < bs.numChunks; i++ {
+		if !bs.bitmap.isSet(i) {
+			return false
+		}
+	}
+	return true
+}
+
+// filled tells BlockFill clients that [off, off+length) is resident, and
+// completes the BlockFill socket once the whole blob is.
+func (bs *blobState) filled(ctx context.Context, off, length int64) {
+	bs.mu.Lock()
+	srv := bs.fill
+	if srv == nil {
+		bs.mu.Unlock()
+		return
+	}
+	var ref *handle
+	if bs.allPresentLocked() {
+		ref = bs.fillRef
+		bs.fill, bs.fillRef = nil, nil
+	}
+	bs.mu.Unlock()
+
+	srv.Filled(off, length)
+	if ref != nil {
+		bs.completeFill(ctx, srv, ref)
+	}
+}
+
+// completeFill removes the BlockFill socket of a complete blob. A client
+// that finds no socket reads the data file directly, so the data and the
+// bitmap are made durable first.
+func (bs *blobState) completeFill(ctx context.Context, srv *blockfill.Server, ref *handle) {
+	defer ref.Release()
+	bs.mu.Lock()
+	f := bs.dataFile
+	err := bs.bitmap.sync()
+	bs.mu.Unlock()
+	if err == nil {
+		err = f.Sync()
+	}
+	if err != nil {
+		// Keep the socket: clients keep asking, and every range they ask
+		// for is resident.
+		log.G(ctx).WithError(err).WithField("blob", bs.desc.Digest).Warn("cache: sync complete blob")
+		srv.Close()
+		return
+	}
+	if err := srv.Complete(); err != nil {
+		log.G(ctx).WithError(err).WithField("blob", bs.desc.Digest).Warn("cache: remove fill socket")
+	}
+	os.Remove(filepath.Join(bs.dir, namespaceFile))
+	log.G(ctx).WithField("blob", bs.desc.Digest).Debug("cache: blob complete")
 }
 
 // Compile-time assertion.

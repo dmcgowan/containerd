@@ -23,6 +23,17 @@
 //	<root>/<sha256-hex>/
 //	    data         — sparse uncompressed EROFS image
 //	    present.bm   — per-chunk presence bitmap
+//	    data.blockfill — BlockFill socket of data, while data is incomplete
+//	    namespace      — namespace the socket is served in, while data is incomplete
+//
+// # BlockFill
+//
+// While a blob is incomplete the cache serves the BlockFill socket of its
+// data file (see pkg/blockfill and docs/blockfill.md), so other processes can read the data file and have the
+// ranges they need filled. The socket exists from the moment the data file
+// does until every chunk is resident and durable; a reader that finds no
+// socket can read the data file directly. The socket outlives the daemon:
+// Recover serves it again after a restart, and clients wait meanwhile.
 //
 // # Lifetime / garbage collection
 //
@@ -49,8 +60,8 @@ import (
 
 	"github.com/containerd/containerd/v2/core/content"
 	contentindex "github.com/containerd/containerd/v2/core/content/index"
-	"github.com/containerd/containerd/v2/internal/erofsmeta"
 	"github.com/containerd/containerd/v2/internal/netbudget"
+	"github.com/containerd/containerd/v2/pkg/blockfill"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/log"
 	"github.com/opencontainers/go-digest"
@@ -137,6 +148,10 @@ func New(stateRoot string, store contentindex.Store, cs content.Store) *LocalCac
 
 // LocalCache is the concrete implementation of Cache.
 type LocalCache struct {
+	// BackgroundFill fills the rest of an incomplete blob in the
+	// background once a BlockFill client connects to it.
+	BackgroundFill bool
+
 	root  string
 	store contentindex.Store
 	cs    content.Store
@@ -166,6 +181,9 @@ func (c *LocalCache) Attach(ctx context.Context, desc ocispec.Descriptor, p cont
 	if bs, ok := c.blobs[key]; ok {
 		bs.mu.Lock()
 		bs.refs++
+		if bs.provider == nil {
+			bs.provider = p
+		}
 		bs.mu.Unlock()
 		c.mu.Unlock()
 		return &handle{bs: bs, cache: c, attachCtx: ctx}, nil
@@ -195,6 +213,11 @@ func (c *LocalCache) Attach(ctx context.Context, desc ocispec.Descriptor, p cont
 		os.RemoveAll(dir)
 		return nil, fmt.Errorf("cache: init: %w", err)
 	}
+	if err := c.serveFill(ctx, bs); err != nil {
+		h := &handle{bs: bs, cache: c, attachCtx: ctx}
+		h.Release()
+		return nil, fmt.Errorf("cache: %w", err)
+	}
 
 	log.G(ctx).WithFields(log.Fields{
 		"blob":       desc.Digest,
@@ -213,8 +236,18 @@ func (c *LocalCache) Attach(ctx context.Context, desc ocispec.Descriptor, p cont
 func (c *LocalCache) Remove(dgst digest.Digest) error {
 	key := dgst.String()
 	c.mu.Lock()
+	bs := c.blobs[key]
 	delete(c.blobs, key)
 	c.mu.Unlock()
+	if bs != nil {
+		bs.mu.Lock()
+		srv := bs.fill
+		bs.fill, bs.fillRef = nil, nil
+		bs.mu.Unlock()
+		if srv != nil {
+			srv.Close()
+		}
+	}
 	if err := os.RemoveAll(c.blobDir(digestKey(key))); err != nil {
 		return fmt.Errorf("cache: remove %s: %w", key, err)
 	}
@@ -246,88 +279,119 @@ func (c *LocalCache) Warm(ctx context.Context, desc ocispec.Descriptor, p conten
 	return nil
 }
 
-// PrepareRanges synchronously warms each requested byte range into the
-// sparse cache file and returns once they are resident.  Subsequent
-// reads of those ranges via Handle.ReadAt (or directly from the backing
-// file path) hit already-resident pages — no kernel mount, no fanotify
-// supervisor, no per-read RPC.
-//
-// The (ranges-aware) caller is responsible for knowing WHICH ranges to
-// warm.  This lets the cache stay format-agnostic: callers that know
-// about EROFS metadata layouts pass the SB chunk + the inode-table
-// region; callers that just want a byte range pass that range.  See
-// PrepareForFSView for the EROFS-aware convenience wrapper that resolves
-// the metadata range using internal/erofsmeta.
-//
-// Releases the temporary handle before returning.
-func (c *LocalCache) PrepareRanges(ctx context.Context, desc ocispec.Descriptor, p contentindex.ByteProvider, ranges []ByteRange) error {
+// Prepare creates the cache entry of a lazily ingested blob: the sparse
+// data file and, while it is incomplete, its BlockFill socket. Mounts of
+// the blob can be read once Prepare returns.
+func (c *LocalCache) Prepare(ctx context.Context, desc ocispec.Descriptor, p contentindex.ByteProvider) error {
 	h, err := c.Attach(ctx, desc, p)
 	if err != nil {
-		return fmt.Errorf("cache: prepare attach: %w", err)
+		return fmt.Errorf("cache: prepare: %w", err)
 	}
-	defer h.Release()
-	for _, r := range ranges {
-		if r.End <= r.Start {
-			continue
-		}
-		if err := h.EnsureRange(ctx, r.Start, r.End-r.Start); err != nil {
-			return fmt.Errorf("cache: prepare [%d,%d): %w", r.Start, r.End, err)
-		}
-	}
-	return nil
+	return h.Release()
 }
 
-// PrepareForFSView synchronously warms an EROFS image's superblock and
-// inode-table (metadata) region so that subsequent path-resolution reads
-// — typically /etc/passwd and /etc/group via go-erofs's fs.FS over the
-// backing file's io.ReaderAt — hit already-resident pages.  This is the
-// core building block for replacing the spec-build kernel mount with a
-// pure ReaderAt fsview pass.
-//
-// Implementation note: the SB lives in the first 4 KiB chunk; the inode
-// table lives somewhere later in the file (often near the end for
-// merged Docker layers).  We warm the SB chunk first, then read SB via
-// the auto-warming Handle.ReadAt to learn meta_blkaddr, then warm the
-// inode-table region.  EROFS knowledge is contained entirely in
-// internal/erofsmeta; this method orchestrates two EnsureRange calls.
-//
-// Returns nil if the image's SB cannot be parsed as EROFS — caller
-// continues without pre-fill (e.g. falls back to the daemon-side
-// mount).  Returns a non-nil error only when a warm operation itself
-// fails (network, chunk verify, etc.).
-func (c *LocalCache) PrepareForFSView(ctx context.Context, desc ocispec.Descriptor, p contentindex.ByteProvider) error {
-	h, err := c.Attach(ctx, desc, p)
-	if err != nil {
-		return fmt.Errorf("cache: prepare-fsview attach: %w", err)
-	}
-	defer h.Release()
+const namespaceFile = "namespace"
 
-	// Step 1: ensure the SB-bearing chunk is present.  The SB lives at
-	// offset 1024 and is well under 4 KiB; EnsureRange covers it.
-	if err := h.EnsureRange(ctx, 0, int64(erofsmeta.SuperBlockOffset+erofsmeta.SuperBlockSize)); err != nil {
-		return fmt.Errorf("cache: prepare-fsview SB chunk: %w", err)
-	}
-
-	// Step 2: parse the SB via the handle's auto-warming ReaderAt.
-	// Handle.ReadAt is itself an io.ReaderAt; erofsmeta.MetadataRange
-	// re-issues EnsureRange under the hood for any chunk it touches,
-	// so this is safe regardless of which chunk(s) the SB straddles.
-	off, length, parseErr := erofsmeta.MetadataRange(h)
-	if parseErr != nil || off <= 0 || length <= 0 {
-		// Not an EROFS image, or unparseable SB — silently no-op.
+// serveFill serves the BlockFill socket of a newly attached blob while it
+// is incomplete, and removes a socket left behind by a blob that is
+// complete.
+func (c *LocalCache) serveFill(ctx context.Context, bs *blobState) error {
+	sock := blockfill.SocketPath(bs.dataPath())
+	bs.mu.Lock()
+	complete := bs.allPresentLocked()
+	f := bs.dataFile
+	bs.mu.Unlock()
+	if complete {
+		if err := os.Remove(sock); err == nil {
+			log.G(ctx).WithField("blob", bs.desc.Digest).Debug("cache: removed fill socket of complete blob")
+		}
+		os.Remove(filepath.Join(bs.dir, namespaceFile))
 		return nil
 	}
 
-	// Step 3: warm the inode-table region so dirent / inode reads from
-	// path resolution succeed without further fills.
-	if err := h.EnsureRange(ctx, off, length); err != nil {
-		return fmt.Errorf("cache: prepare-fsview metadata [%d,%d): %w", off, off+length, err)
+	ns, err := namespaces.NamespaceRequired(ctx)
+	if err != nil {
+		return err
 	}
+	if err := os.WriteFile(filepath.Join(bs.dir, namespaceFile), []byte(ns), 0o644); err != nil {
+		return fmt.Errorf("record fill namespace: %w", err)
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+
+	ref := &handle{bs: bs, cache: c, attachCtx: detachContext(ctx)}
+	srv := blockfill.NewServer(fi.Size(), func(fctx context.Context, off, length int64) error {
+		return ref.EnsureRange(namespaces.WithNamespace(fctx, ns), off, length)
+	})
+	for _, r := range ref.ResidentRanges() {
+		srv.Filled(r.Start, r.End-r.Start)
+	}
+	if c.BackgroundFill {
+		srv.OnConnect = func() {
+			if err := ref.WarmAll(ref.attachCtx); err != nil {
+				log.G(ref.attachCtx).WithError(err).WithField("blob", bs.desc.Digest).Debug("cache: background fill")
+			}
+		}
+	}
+
+	bs.mu.Lock()
+	bs.refs++
+	bs.fill, bs.fillRef = srv, ref
+	bs.mu.Unlock()
+	if err := srv.Serve(bs.dataPath()); err != nil {
+		bs.mu.Lock()
+		bs.fill, bs.fillRef = nil, nil
+		bs.mu.Unlock()
+		ref.Release()
+		return err
+	}
+	log.G(ctx).WithFields(log.Fields{"blob": bs.desc.Digest, "socket": sock}).Debug("cache: serving fill socket")
 	return nil
 }
 
-// readerAtAdapter is no longer needed — Handle.ReadAt is itself the
-// io.ReaderAt interface (see handle.go).  Kept here as documentation.
+// Recover serves again the BlockFill sockets of blobs left incomplete by a
+// previous daemon. Fills wait until the blob's provider is registered.
+func (c *LocalCache) Recover(ctx context.Context) error {
+	entries, err := os.ReadDir(c.root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, e := range entries {
+		dir := filepath.Join(c.root, e.Name())
+		if _, err := os.Lstat(blockfill.SocketPath(filepath.Join(dir, "data"))); err != nil {
+			continue
+		}
+		dgst := digest.NewDigestFromEncoded(digest.SHA256, e.Name())
+		lg := log.G(ctx).WithField("blob", dgst)
+		if err := dgst.Validate(); err != nil {
+			lg.WithError(err).Warn("cache: fill socket in unexpected directory")
+			continue
+		}
+		ns, err := os.ReadFile(filepath.Join(dir, namespaceFile))
+		if err != nil {
+			lg.WithError(err).Warn("cache: fill socket without namespace")
+			continue
+		}
+		nctx := namespaces.WithNamespace(ctx, string(ns))
+		info, err := c.store.Info(nctx, dgst)
+		if err != nil {
+			lg.WithError(err).Warn("cache: recover fill socket")
+			continue
+		}
+		h, err := c.Attach(nctx, ocispec.Descriptor{MediaType: info.MediaType, Digest: dgst, Size: info.Size}, nil)
+		if err != nil {
+			lg.WithError(err).Warn("cache: recover fill socket")
+			continue
+		}
+		h.Release()
+	}
+	return nil
+}
 
 // digestKey strips the algorithm prefix from a digest string.
 func digestKey(digestStr string) string {

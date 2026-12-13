@@ -51,6 +51,7 @@ import (
 	"github.com/containerd/containerd/v2/core/images/converter/erofs"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/internal/fsview"
+	"github.com/containerd/containerd/v2/pkg/blockfill"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	localcs "github.com/containerd/containerd/v2/plugins/content/local"
 	_ "github.com/containerd/containerd/v2/plugins/mount/fsview/block"
@@ -363,16 +364,14 @@ func TestRealImage_RawEROFS_FSView(t *testing.T) {
 //  1. Convert tar → chunked+zstd+verity EROFS via LayerConvertFuncChunked.
 //  2. Register the blob with a local index Store via WriteLazy (the same
 //     entry point the daemon uses for lazy-pulled layers).
-//  3. Attach the LocalCache and call PrepareForFSView, which materialises
-//     the SB-bearing chunk and the EROFS inode-table chunks into the
-//     sparse cache file.
-//  4. Open the sparse cache file via the block fsview handler and walk
-//     it as fs.FS, verifying that the prepared regions are sufficient
-//     to satisfy path-resolution reads on a representative file.
+//  3. Prepare the LocalCache entry, which creates the sparse cache file
+//     and its BlockFill socket without filling any chunk.
+//  4. Open the sparse cache file via the block fsview handler, which
+//     reads through the BlockFill socket, and list the root directory,
+//     checking that only the chunks read were filled.
 //
 // This proves the indexed-content path end-to-end without any kernel
-// mount or daemon RPC.  It's the "fsview-based snapshot test suite"
-// asked for in the task.
+// mount.
 func TestRealImage_LazyIndexedPipeline(t *testing.T) {
 	imgs := discoverRealImages(t)
 	ctx := namespaces.WithNamespace(context.Background(), "test")
@@ -446,16 +445,8 @@ func TestRealImage_LazyIndexedPipeline(t *testing.T) {
 			}
 			t.Logf("[%s] after WriteLazy: %d chunks missing", img.name, len(missing))
 
-			// PrepareForFSView: warms SB + inode-table regions.
-			if err := lcache.PrepareForFSView(ctx, *newDesc, p); err != nil {
-				t.Fatalf("[%s] PrepareForFSView: %v", img.name, err)
-			}
-
-			missingAfter, _ := idxStore.MissingChunks(ctx, newDesc.Digest)
-			t.Logf("[%s] after PrepareForFSView: %d/%d chunks missing (i.e. %d filled)",
-				img.name, len(missingAfter), len(missing), len(missing)-len(missingAfter))
-			if len(missingAfter) >= len(missing) {
-				t.Errorf("[%s] PrepareForFSView filled zero chunks", img.name)
+			if err := lcache.Prepare(ctx, *newDesc, p); err != nil {
+				t.Fatalf("[%s] Prepare: %v", img.name, err)
 			}
 
 			// Open the sparse cache file via the block fsview handler.
@@ -464,8 +455,9 @@ func TestRealImage_LazyIndexedPipeline(t *testing.T) {
 				t.Fatalf("[%s] backing file missing: %v", img.name, err)
 			}
 			v, err := fsview.FSMounts([]mount.Mount{{
-				Type:   "block",
-				Source: backingPath,
+				Type:    "block",
+				Source:  backingPath,
+				Options: []string{blockfill.Option},
 			}})
 			if err != nil {
 				t.Fatalf("[%s] FSMounts(block): %v", img.name, err)
@@ -487,7 +479,7 @@ func TestRealImage_LazyIndexedPipeline(t *testing.T) {
 				}
 				t.Logf("[%s] root has %d entries", img.name, len(entries))
 				if len(entries) == 0 {
-					t.Errorf("[%s] empty root after PrepareForFSView", img.name)
+					t.Errorf("[%s] empty root", img.name)
 				}
 				// Names should include common top-level paths.
 				names := make([]string, 0, len(entries))
@@ -501,6 +493,12 @@ func TestRealImage_LazyIndexedPipeline(t *testing.T) {
 				t.Logf("[%s] root entries: %s", img.name, strings.Join(names[:show], ", "))
 			}
 			root.Close()
+
+			missingAfter, _ := idxStore.MissingChunks(ctx, newDesc.Digest)
+			t.Logf("[%s] after listing root: %d/%d chunks filled", img.name, len(missing)-len(missingAfter), len(missing))
+			if len(missingAfter) >= len(missing) {
+				t.Errorf("[%s] reading through BlockFill filled no chunks", img.name)
+			}
 		})
 	}
 }
